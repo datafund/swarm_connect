@@ -573,7 +573,7 @@ class X402Middleware(BaseHTTPMiddleware):
         """
         from app.x402.settlement import (AFTER_WORK, OUTCOME_UNKNOWN_HEADERS,
                                          outcome_unknown, outcome_unknown_refusal, replay_guard,
-                                         request_nonce)
+                                         request_nonce, valid_transaction)
         from app.x402.audit import log_payment_failed, log_payment_settled
 
         settlement = getattr(request.state, "x402_settlement", None)
@@ -593,6 +593,7 @@ class X402Middleware(BaseHTTPMiddleware):
             payment_payload = getattr(request.state, "x402_payment", None)
             payment_requirements = getattr(request.state, "x402_requirements", None)
             unknown_outcome = False
+            unknown_transaction = None
             # The log line's form of `failure` (#649): the facilitator's own
             # text escaped and cut on its own, so the cut never eats it all.
             logged_failure = None
@@ -655,6 +656,7 @@ class X402Middleware(BaseHTTPMiddleware):
                     audited_failure = (f"facilitator reported {audit_text(failure)} "
                                        f"(the transaction may have been sent)")
                     failure = f"facilitator reported {failure} (the transaction may have been sent)"
+                    unknown_transaction = valid_transaction(getattr(settlement, "transaction", None))
                     unknown_outcome = True
             except Exception as e:
                 outcome_unknown.release(auth_key)    # an unknown outcome now
@@ -678,8 +680,9 @@ class X402Middleware(BaseHTTPMiddleware):
                 # multi-line text, and a definite refusal can come with CR/LF
                 # around its code. The audit record has it escaped and cut at
                 # 2000 characters (#741).
+                tx_note = f" (tx={unknown_transaction})" if unknown_transaction is not None else ""
                 logger.error(f"x402: settlement failed after delivery on {request.url.path}: "
-                             f"{logged_failure or one_line(failure, quote=True)}")
+                             f"{logged_failure or one_line(failure, quote=True)}{tx_note}")
                 if unknown_outcome:
                     # The facilitator may or may not have moved the money: not
                     # a refusal. Same record as settlement.py uses for it. Not
@@ -690,7 +693,7 @@ class X402Middleware(BaseHTTPMiddleware):
                     log_payment_failed(client_ip=client_ip, reason=audited_failure or audit_text(failure),
                                        stage="settle",
                                        wallet_address=payer, nonce=request_nonce(request),
-                                       x402_version=paid_version(request))
+                                       x402_version=paid_version(request), transaction_hash=unknown_transaction)
                     x402_settlements_total.labels(result="error", version=paid_version_label(request)).inc()
                     # The write-ahead entry (AFTER_WORK, on disk) is the record:
                     # the dependency stops any later attempt with it before the
