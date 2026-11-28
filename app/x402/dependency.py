@@ -12,6 +12,7 @@ settlement and response headers.
 """
 import json
 import logging
+import time
 from typing import Optional
 
 from fastapi import HTTPException, Request
@@ -520,6 +521,67 @@ def _decode_v1_payment(header_value, payment_requirements):
     return payment_payload
 
 
+# The shortest lifetime an authorization may have left when it is accepted
+# (#646). The facilitator checks the window at verify, but a paid route that
+# settles after its work (the middleware fallback) settles later: an
+# authorization valid at verify and expired at settle would get its work done
+# and its settlement refused. Standard clients sign validBefore = now +
+# maxTimeoutSeconds (300), so 120 s leaves 180 s for the client's delay and
+# clock skew, and guarantees 120 s from here to validBefore for the work and
+# the settle call.
+AUTHORIZATION_MIN_REMAINING_SECONDS = 120
+
+
+def _now() -> int:
+    """Wall-clock Unix seconds, the time base of validAfter and validBefore."""
+    return int(time.time())
+
+
+def _authorization_window_refusal(payment_payload, payment_requirements) -> Optional[HTTPException]:
+    """A 402 for an authorization that is not valid yet or expires too soon, else None.
+
+    Same for v1 and v2: both carry the EIP-3009 authorization at
+    payload.authorization, its fields validated as decimal integer strings.
+    """
+    try:
+        auth = payment_payload.payload.authorization
+        valid_after, valid_before = int(auth.valid_after), int(auth.valid_before)
+    except (AttributeError, TypeError, ValueError):
+        return None     # not an EIP-3009 authorization: refused earlier
+    now = _now()
+    if valid_after >= now:
+        message = ("The payment authorization is not valid yet: its validAfter is not in the past. "
+                   "Sign a new payment for the offer in accepts, with validAfter before the current "
+                   "time (standard x402 clients use 0 or a time shortly before signing). "
+                   "Nothing was charged.")
+        logger.warning(f"x402: refusing a payment authorization that is not valid yet "
+                       f"(validAfter {valid_after - now} s from now)")
+        return HTTPException(status_code=402, detail={
+            "code": "PAYMENT_AUTHORIZATION_NOT_YET_VALID",
+            "message": message,
+            "x402Version": X402_VERSION,
+            "error": message,
+            "accepts": [payment_requirements.model_dump(by_alias=True)],
+        })
+    if valid_before - now < AUTHORIZATION_MIN_REMAINING_SECONDS:
+        message = (f"The payment authorization expires too soon: the gateway needs at least "
+                   f"{AUTHORIZATION_MIN_REMAINING_SECONDS} seconds before its validBefore to complete "
+                   f"and settle this request. Sign a new payment for the offer in accepts, right "
+                   f"before sending it, with validBefore maxTimeoutSeconds after signing. "
+                   f"Nothing was charged.")
+        logger.warning(f"x402: refusing a payment authorization that expires too soon "
+                       f"({valid_before - now} s left, at least "
+                       f"{AUTHORIZATION_MIN_REMAINING_SECONDS} s needed)")
+        return HTTPException(status_code=402, detail={
+            "code": "PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON",
+            "message": message,
+            "x402Version": X402_VERSION,
+            "error": message,
+            "accepts": [payment_requirements.model_dump(by_alias=True)],
+        })
+    return None
+
+
 async def settle_payment_if_offered(request: Request) -> None:
     """Settle an x402 payment when one is presented; otherwise let the request pass.
 
@@ -943,6 +1005,21 @@ async def require_x402_payment(request: Request) -> None:
         x402_payments_total.labels(mode="unavailable", version=version).inc()
         from app.x402.accept_gate import refusal
         raise refusal(gate_reason)
+
+    # The authorization must stay valid until this request has settled (#646),
+    # also on a route that settles after its work. Checked only now, so a
+    # replay, a 409 and the "already used" 402 keep their answers. Not for a
+    # retry whose earlier settlement before its work got no answer: it may
+    # already have been charged, and settles at most once (a refusal there is
+    # its 409), so it is never told to sign a new payment.
+    if unknown_kind is None:
+        window_refusal = _authorization_window_refusal(payment_payload, payment_requirements)
+        if window_refusal is not None:
+            replay_guard.release(auth_key)
+            if idempotency_id is not None:
+                from app.x402.idempotency import idempotency_store
+                idempotency_store.abandon(*idempotency_id)
+            raise window_refusal
 
     logger.info(f"x402: Payment verified for payer {verify_response.payer}")
     # The protocol version is the one this request was dispatched on, decided

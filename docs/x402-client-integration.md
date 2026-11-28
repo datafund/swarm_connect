@@ -144,6 +144,22 @@ quote's `amount`; its `max_amount_required` is the same value and is deprecated.
 `GET /health` lists the x402 versions the gateway accepts in `x402.versions`
 (`[1, 2]` on both hosted gateways).
 
+**Authorization lifetime (#646).** Sign the payment right before you send
+it, and set the EIP-3009 `validBefore` to the signing time plus the offer's
+`maxTimeoutSeconds` (300), and `validAfter` to a time before signing (or `0`).
+The x402 Python SDK does exactly this (`validAfter` 60 s before signing); the
+`@x402/evm` 2.x client sends `validAfter` `0` and, inferred from a recorded
+payment rather than read in its source, `validBefore` signing time plus
+`maxTimeoutSeconds`. The gateway refuses, before any work and without
+charging, an authorization with less than **120 seconds** left before its
+`validBefore` (`402 PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON`) or one that is
+not valid yet (`402 PAYMENT_AUTHORIZATION_NOT_YET_VALID`). Both answers carry
+a fresh `accepts`: sign a new authorization for it, with the full lifetime,
+and check your clock. So a payment made with a shorter window than 120 s, or
+signed more than about 180 s before it reaches the gateway, is refused.
+The facilitator checks the window at verify as well; whether it also refuses
+an authorization close to expiry is not verified (hypothesis).
+
 **Before signing, check `network` and `asset`** against the chain you mean to
 pay on, and `payTo` if you know the gateway's address. A client signs whatever
 the 402 names: pointed at a mainnet gateway, a key you think of as testnet-only
