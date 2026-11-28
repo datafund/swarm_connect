@@ -3,7 +3,7 @@ import pytest
 
 from app.core.log_text import LOG_TEXT_LIMIT, one_line
 
-BIDI = "‪‫‬‭‮⁦⁧⁨⁩‎‏"
+BIDI = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f"
 
 
 def _printable_one_line(text):
@@ -19,9 +19,36 @@ def test_plain_ascii_is_unchanged():
     assert one_line("insufficient_funds", quote=True) == "'insufficient_funds'"
 
 
-def test_quote_matches_repr_for_plain_text():
-    for text in ("insufficient_funds", "0x" + "a1" * 20, "a b\nc\td\\e"):
-        assert one_line(text, quote=True) == repr(text)
+def _ascii_rule(text):
+    """The documented rule: ascii()'s escapes inside single quotes, with the
+    apostrophe escaped too (ascii() would switch to double quotes)."""
+    inner = ascii(text)[1:-1]
+    if ascii(text)[0] == '"':          # ascii() chose double quotes: text has an apostrophe
+        inner = inner.replace("'", "\\'")
+    return "'" + inner + "'"
+
+
+@pytest.mark.parametrize("text", [
+    "insufficient_funds", "0x" + "a1" * 20, "a b\nc\td\\e", "nul\x00del\x7f",
+    "it's", "it's \"quoted\"", "\"only double\"", "caf\u00e9", "\u202egnp.exe", "\U0001f600",
+    "e\u0301", "\u2028x\u2029", "\x85\xa0",
+])
+def test_quote_follows_the_ascii_rule(text):
+    assert one_line(text, quote=True) == _ascii_rule(text)
+
+
+def test_quote_matches_repr_only_for_ascii_without_an_apostrophe():
+    import random
+    rng = random.Random(649)
+    for _ in range(20_000):
+        text = "".join(chr(rng.randrange(0, 128)) for _ in range(rng.randrange(0, 20)))
+        assert one_line(text, quote=True) == _ascii_rule(text)
+        if "'" not in text:
+            assert one_line(text, quote=True) == repr(text), text
+    # Where repr differs: an apostrophe (repr switches to double quotes) and
+    # printable non-ASCII (repr keeps it).
+    assert repr("it's") == '"it\'s"' and one_line("it's", quote=True) == "'it\\'s'"
+    assert repr("caf\u00e9") == "'caf\u00e9'" and one_line("caf\u00e9", quote=True) == "'caf\\xe9'"
 
 
 @pytest.mark.parametrize("text, escaped", [
@@ -29,10 +56,10 @@ def test_quote_matches_repr_for_plain_text():
     ("tab\there", "tab\\there"),
     ("back\\slash", "back\\\\slash"),
     ("nul\x00esc\x1bdel\x7f", "nul\\x00esc\\x1bdel\\x7f"),
-    ("é", "e\\u0301"),
-    ("é", "\\xe9"),
+    ("e\u0301", "e\\u0301"),
+    ("\u00e9", "\\xe9"),
     ("\U0001f600", "\\U0001f600"),
-    ("  \x85", "\\u2028\\u2029\\x85"),
+    ("\u2028\u2029\x85", "\\u2028\\u2029\\x85"),
 ])
 def test_control_and_non_ascii_are_escaped(text, escaped):
     assert one_line(text) == escaped
@@ -65,7 +92,7 @@ def test_cut_never_splits_an_escape():
     assert out == "A" * 198 + "\\n" + " ...[1 more characters]"
     out = one_line("A" * 199 + "\n")                # \n would end at 201: cut before it
     assert out == "A" * 199 + " ...[1 more characters]"
-    out = one_line("A" * 195 + "‮" * 3)        # ‮ is 6 characters
+    out = one_line("A" * 195 + "\u202e" * 3)        # \u202e is 6 characters
     assert out == "A" * 195 + " ...[3 more characters]"
 
 
@@ -106,3 +133,42 @@ def test_str_subclass_is_read_as_text():
         pass
 
     assert one_line(Sub("a\nb")) == "a\\nb"
+
+
+def test_str_subclass_overrides_are_never_called():
+    class Hostile(str):
+        def __iter__(self):
+            raise RuntimeError("iter")
+
+        def __len__(self):
+            raise RuntimeError("len")
+
+        def __getitem__(self, i):
+            raise RuntimeError("getitem")
+
+        def __str__(self):
+            raise RuntimeError("str")
+
+    assert one_line(Hostile("a\nb" + "x" * 300)) == "a\\nb" + "x" * 196 + " ...[104 more characters]"
+    assert one_line(Hostile("ok"), quote=True) == "'ok'"
+
+
+def test_str_returning_a_hostile_subclass_is_read_as_text():
+    class Hostile(str):
+        def __iter__(self):
+            raise RuntimeError("iter")
+
+    class Value:
+        def __str__(self):
+            return Hostile("v\r\n")
+
+    assert one_line(Value()) == "v\\r\\n"
+
+
+def test_a_base_exception_from_str_passes_through():
+    class Interrupting:
+        def __str__(self):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        one_line(Interrupting())

@@ -24,7 +24,7 @@ from tests.x402_v2_builders import PAYER, nonce_hex, pay
 
 MAIN = ("POST", "/api/v1/stamps/")
 VERSIONS = [1, 2]
-BIDI = "‮⁦⁧⁨⁩‪‫‬‭‎‏"
+BIDI = "\u202e\u2066\u2067\u2068\u2069\u202a\u202b\u202c\u202d\u200e\u200f"
 FORGED = "INFO:app.x402.dependency:x402: Payment verified for payer 0xforged"
 # CR/LF that would start a forged line, bidi controls, and 20,000 characters.
 EVIL = "bad\r\n" + FORGED + "\n" + BIDI + "gnp.exe" + "A" * 20_000

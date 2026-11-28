@@ -12,7 +12,7 @@ listed pre-broadcast codes are (settlement.settle_refusal_is_definite), and
 that very RPC error is what a facilitator sends when sending the transaction
 failed, possibly after it was broadcast. It is an unknown outcome now, and the
 text is still never shown; the unknown-outcome log line carries it escaped on
-one line (repr), the audit record as it came.
+one line (repr then, one_line since #649), the audit record as it came.
 """
 import logging
 from unittest.mock import AsyncMock
@@ -54,7 +54,7 @@ def _logged_in_full(caplog):
 
 
 def _logged_in_full_on_one_line(caplog):
-    """The whole text, escaped by repr, in one log line (#660)."""
+    """The whole text, escaped (repr in #660, one_line since #649), in one log line."""
     escaped = RAW.replace("\n", "\\n")
     return any(escaped in rec.getMessage() and "\n" not in rec.getMessage() for rec in caplog.records)
 
