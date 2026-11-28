@@ -995,6 +995,13 @@ async def require_x402_payment(request: Request) -> None:
     if normalize_address(payer) != auth_key[0]:
         logger.warning(f"x402: facilitator reported payer {payer!r}, but the authorization is "
                        f"signed by {auth_key[0]!r}; refused before settlement")
+        if unknown_kind is not None:
+            # A retry of an authorization whose settlement before its work got
+            # no answer (BEFORE_WORK; AFTER_WORK is refused above): it may
+            # already have been charged, so never a payable 402. Its 409, as
+            # for a refusal at verify, and nothing is settled.
+            raise outcome_unknown_refusal(auth_key, "payer_mismatch",
+                                          where="verify", request=request)
         raise HTTPException(
             status_code=402,
             detail={
@@ -1082,7 +1089,7 @@ async def require_x402_payment(request: Request) -> None:
                 idempotency_store.abandon(*idempotency_id)
             raise window_refusal
 
-    logger.info(f"x402: Payment verified for payer {verify_response.payer}")
+    logger.info(f"x402: Payment verified for payer {auth_key[0]}")
     # The protocol version is the one this request was dispatched on, decided
     # by its payment header (X-PAYMENT is v1, PAYMENT-SIGNATURE is v2; D2/D7 in
     # #596), never the x402Version inside the client's payload (#601). Read by
@@ -1092,7 +1099,11 @@ async def require_x402_payment(request: Request) -> None:
 
     # Store payment info on request.state for middleware settlement
     request.state.x402_mode = "paid"
-    request.state.x402_payer = payer
+    # The canonical signer (#647): the same wallet as the facilitator's payer
+    # after the check above, in one spelling (lowercase, 0x), so the handlers,
+    # the bandwidth ledger, the ownership registry, the receipt and the audit
+    # records agree with the Idempotency-Key and replay paths, which use it too.
+    request.state.x402_payer = auth_key[0]
     request.state.x402_payment = payment_payload
     request.state.x402_requirements = payment_requirements
     # The gateway's v2 offer, sent to the facilitator for a v2 payment (#607).

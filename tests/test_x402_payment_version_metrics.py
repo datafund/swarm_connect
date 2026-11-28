@@ -273,7 +273,6 @@ def test_payload_cannot_claim_another_version(gw):  # noqa: F811
     counted or audited as a payment of either version (#601 counted it as 1).
     """
     client, fac, _, _ = gw
-    fac.verify.return_value.payer = "0x" + "e5" * 20
     paid1, paid2 = _payments("paid", "1"), _payments("paid", "2")
     settled1, settled2 = _settlements("settled", "1"), _settlements("settled", "2")
     start = len(_audit_events())

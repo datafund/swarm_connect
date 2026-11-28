@@ -722,7 +722,7 @@ If the gateway cannot read or write its record of these authorizations, every pa
 | "Insufficient balance" | Wallet lacks USDC | Fund wallet |
 | "Invalid signature" | Wrong private key or network | Check configuration |
 | "Payment verification failed" | Facilitator rejected | Check payment amount |
-| "Payment verification failed: payer does not match the authorization." | The facilitator verified the payment for a different wallet than the one that signed it. Checked on every paid request, with or without an `Idempotency-Key`. Nothing was settled or charged | Your payment is not at fault: retry later; if it repeats, report it to the gateway's support contact |
+| "Payment verification failed: payer does not match the authorization." | The facilitator verified the payment for a different wallet than the one that signed it. Checked on every paid request, with or without an `Idempotency-Key`. This request was not settled or charged. (A retry of an authorization whose earlier settlement got no answer gets `409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN` instead, since that earlier attempt may have been charged.) | Your payment is not at fault: retry later; if it repeats, report it to the gateway's support contact |
 | 409 `IDEMPOTENCY_KEY_IN_PROGRESS` | Retry of a paid request still running | Retry with the same key after `Retry-After` |
 | 409 `IDEMPOTENCY_KEY_SETTLEMENT_UNKNOWN` | The first payment's settlement returned no answer | This key cannot complete: it keeps answering `409` for 24 h. Check the nonce as in [Payment settlement errors](#payment-settlement-errors), then pay with a new key |
 | 409 `IDEMPOTENCY_KEY_DELIVERED_NOT_STORED` | The first request succeeded; its response was too large to replay | Look up the result; do not pay again |

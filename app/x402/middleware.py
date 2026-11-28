@@ -392,16 +392,21 @@ _STRICT_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}\Z")
 
 def _receipt_payer(request) -> Optional[str]:
     """The payer for the receipt: the verified payer if it is an address, else
-    the signed authorization's `from` (checked before verify, v2_payment)."""
+    the signed authorization's `from` (checked before verify, v2_payment).
+
+    Since #647 the verified payer is stored canonical (lowercase), and is the
+    signer's wallet: then the signer's own spelling is returned, so the client
+    gets back the address it signed with, checksum case included."""
     state = getattr(request, "state", None)
     payer = getattr(state, "x402_payer", None)
-    if isinstance(payer, str) and _STRICT_ADDRESS.match(payer):
-        return payer
     try:
         signer = getattr(state, "x402_payment").exact_payload.authorization.from_
     except Exception:
-        return None
-    return signer if isinstance(signer, str) and _STRICT_ADDRESS.match(signer) else None
+        signer = None
+    signer = signer if isinstance(signer, str) and _STRICT_ADDRESS.match(signer) else None
+    if isinstance(payer, str) and _STRICT_ADDRESS.match(payer):
+        return signer if signer is not None and signer.lower() == payer.lower() else payer
+    return signer
 
 
 def encode_payment_response_v2(settlement, request) -> Optional[str]:
