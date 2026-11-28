@@ -71,7 +71,9 @@ def parse_trusted_proxy_cidrs(value):
     whitespace and empty entries are ignored, so the tuple can be empty. `*` on
     its own trusts any peer. Raises ValueError for anything else: a network
     with host bits set ("10.0.0.1/8", strict parsing, so a typo is not silently
-    widened), `*` mixed with networks, a zone id, or text that is not a network.
+    widened), `*` mixed with networks, a zone id, an IPv4-mapped IPv6 network
+    ("::ffff:10.0.0.0/104": a mapped peer is matched as IPv4, so such an entry
+    could never match), or text that is not a network.
     """
     if not isinstance(value, str):
         raise ValueError("TRUSTED_PROXY_CIDRS must be text: comma-separated networks, or *")
@@ -81,16 +83,25 @@ def parse_trusted_proxy_cidrs(value):
             raise ValueError("TRUSTED_PROXY_CIDRS: * means any peer and cannot be combined with networks")
         return TRUST_ANY_PEER
     networks = []
+    mapped = ipaddress.ip_network("::ffff:0:0/96")
     for entry in entries:
         try:
             if "%" in entry:
                 raise ValueError("zone id")
-            networks.append(ipaddress.ip_network(entry, strict=True))
+            net = ipaddress.ip_network(entry, strict=True)
         except ValueError:
             raise ValueError(
                 f"TRUSTED_PROXY_CIDRS: {entry[:64]!r} is not a network such as 10.0.0.0/8 "
                 "or an address (host bits must be zero)"
             ) from None
+        if net.version == 6 and net.subnet_of(mapped):
+            ipv4 = ipaddress.ip_network(
+                (int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96))
+            raise ValueError(
+                f"TRUSTED_PROXY_CIDRS: {entry[:64]!r} is an IPv4-mapped IPv6 network, which "
+                f"never matches (mapped peers are checked as IPv4); use {ipv4} instead"
+            )
+        networks.append(net)
     return tuple(networks)
 
 
@@ -581,8 +592,9 @@ class Settings(BaseSettings):
     # meant to cover the hosted Docker setup whichever peer it presents (that
     # the hosted peer is in it is a hypothesis, not measured on the hosts); a
     # peer outside it is logged once. `*` trusts any peer, the behaviour before
-    # #723. Not read when TRUSTED_PROXY_HOPS is 0; empty with hops above 0, or
-    # an invalid entry, fails at startup.
+    # #723. Not used when TRUSTED_PROXY_HOPS is 0, but still validated: an
+    # invalid entry fails at startup whatever the hops, an empty list only
+    # with hops above 0. IPv4-mapped IPv6 entries are refused; use IPv4.
     TRUSTED_PROXY_CIDRS: str = DEFAULT_TRUSTED_PROXY_CIDRS
 
     RATE_LIMIT_ENABLED: bool = True  # Enable global rate limiting

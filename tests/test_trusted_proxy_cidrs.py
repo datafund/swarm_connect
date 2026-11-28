@@ -7,6 +7,7 @@ get a fresh key each time (measured: with hops=1, any peer sending
 `X-Forwarded-For: 198.51.100.7` was keyed as 198.51.100.7).
 """
 import logging
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -116,6 +117,22 @@ class TestTheSetting:
     def test_an_invalid_value_fails_at_startup(self, value):
         with pytest.raises(ValueError, match="TRUSTED_PROXY_CIDRS"):
             Settings(TRUSTED_PROXY_CIDRS=value)
+
+    @pytest.mark.parametrize("value, ipv4", [("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+                                             ("::ffff:10.0.0.2", "10.0.0.2/32"),
+                                             ("::ffff:0:0/96", "0.0.0.0/0"),
+                                             ("10.0.0.0/8,::ffff:192.168.0.0/112", "192.168.0.0/16")])
+    def test_an_ipv4_mapped_network_fails_with_the_ipv4_form(self, value, ipv4):
+        """A mapped peer is matched as IPv4, so a mapped entry could never match."""
+        with pytest.raises(ValueError, match=f"IPv4-mapped.*use {re.escape(ipv4)} instead"):
+            Settings(TRUSTED_PROXY_CIDRS=value)
+
+    def test_an_ipv6_network_merely_containing_the_mapped_range_is_accepted(self):
+        assert Settings(TRUSTED_PROXY_CIDRS="::/0").TRUSTED_PROXY_CIDRS == "::/0"
+
+    def test_an_invalid_value_fails_at_startup_with_hops_zero_too(self):
+        with pytest.raises(ValueError, match="TRUSTED_PROXY_CIDRS"):
+            Settings(TRUSTED_PROXY_CIDRS="garbage", TRUSTED_PROXY_HOPS=0)
 
     @pytest.mark.parametrize("value", ["", " ", " , "])
     def test_an_empty_list_with_hops_fails_at_startup(self, value):
