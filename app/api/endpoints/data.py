@@ -424,7 +424,8 @@ _OWNER_SIG_DESC = (
 async def upload_data(
     request: Request,
     stamp_id: str = Query(..., pattern=r"^[a-fA-F0-9]{64}$"),
-    content_type: str = "application/json",
+    # Sent to Bee as a header, so printable ASCII and spaces only.
+    content_type: str = Query("application/json", pattern=r"^[ -~]+$"),
     validate_stamp: bool = False,
     deferred: bool = False,
     include_timing: bool = False,
