@@ -18,6 +18,7 @@ from typing import Optional
 from fastapi import HTTPException, Request
 
 from app.x402.models_v1 import PaymentPayload
+from app.x402.models_v2 import UINT_STRING_RE
 from app.x402.facilitator_client import FacilitatorClient
 
 from app.core.config import settings
@@ -537,17 +538,35 @@ def _now() -> int:
     return int(time.time())
 
 
-def _authorization_window_refusal(payment_payload, payment_requirements) -> Optional[HTTPException]:
-    """A 402 for an authorization that is not valid yet or expires too soon, else None.
+def _authorization_window_refusal(payment_payload, payment_requirements, version: int) -> Optional[HTTPException]:
+    """The refusal of an authorization whose window cannot be used, else None.
 
     Same for v1 and v2: both carry the EIP-3009 authorization at
-    payload.authorization, its fields validated as decimal integer strings.
+    payload.authorization. The v2 model already requires validAfter and
+    validBefore to be decimal integer strings; the v1 model takes any string
+    (it copies x402 1.0.0), so the same rule is applied here, failing closed:
+    a value that is not a plain decimal string ("0x...", "-1", "", " 1") is
+    400 PAYMENT_HEADER_INVALID, the answer v2 gives for it at decode and v1
+    for an X-PAYMENT it cannot use (#639). Otherwise a 402 for one that is not
+    valid yet or expires too soon.
     """
-    try:
-        auth = payment_payload.payload.authorization
-        valid_after, valid_before = int(auth.valid_after), int(auth.valid_before)
-    except (AttributeError, TypeError, ValueError):
-        return None     # not an EIP-3009 authorization: refused earlier
+    auth = getattr(getattr(payment_payload, "payload", None), "authorization", None)
+    raw = {"validAfter": getattr(auth, "valid_after", None),
+           "validBefore": getattr(auth, "valid_before", None)}
+    malformed = [f"payload.authorization.{name}" for name, value in raw.items()
+                 if not (isinstance(value, str) and UINT_STRING_RE.match(value))]
+    if malformed:
+        header = PAYMENT_SIGNATURE_HEADER if version == 2 else X_PAYMENT_HEADER
+        logger.warning(f"x402: refusing a payment authorization whose window is not decimal "
+                       f"({', '.join(malformed)}, version={version})")
+        return HTTPException(status_code=400, detail={
+            "code": "PAYMENT_HEADER_INVALID",
+            "message": (f"The {header} payment is not well formed ({', '.join(malformed)}): "
+                        f"validAfter and validBefore must be non-negative integers encoded as "
+                        f"decimal strings. Nothing was charged."),
+            "fields": malformed,
+        })
+    valid_after, valid_before = int(raw["validAfter"]), int(raw["validBefore"])
     now = _now()
     if valid_after >= now:
         message = ("The payment authorization is not valid yet: its validAfter is not in the past. "
@@ -1013,7 +1032,8 @@ async def require_x402_payment(request: Request) -> None:
     # already have been charged, and settles at most once (a refusal there is
     # its 409), so it is never told to sign a new payment.
     if unknown_kind is None:
-        window_refusal = _authorization_window_refusal(payment_payload, payment_requirements)
+        window_refusal = _authorization_window_refusal(payment_payload, payment_requirements,
+                                                       2 if paid_v2 else 1)
         if window_refusal is not None:
             replay_guard.release(auth_key)
             if idempotency_id is not None:
