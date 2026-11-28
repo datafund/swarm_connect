@@ -151,9 +151,13 @@ The x402 Python SDK 1.0.0 does exactly this (`validAfter` 60 s before
 signing), and so does the `@x402/evm` client, as read in its 2.17.0 source:
 `validAfter` `0` and `validBefore` signing time plus `maxTimeoutSeconds`
 (2.5.0 sets `validAfter` 600 s before signing). `validAfter` and
-`validBefore` must be decimal integer strings: anything else (hex, a sign,
-spaces, empty) is `400 PAYMENT_HEADER_INVALID` in both versions, and nothing
-is charged. The gateway refuses, before any work and without
+`validBefore` must be JSON strings holding a uint256 in decimal (0 to
+2^256 − 1, at most 78 digits). In an x402 v1 `X-PAYMENT`, a value that is not
+a JSON string (a number, for example) makes the header unreadable: the
+existing `402` "Invalid X-PAYMENT header format". A string that is not such a
+decimal (hex, a sign, spaces, empty, too long or too large) is
+`400 PAYMENT_HEADER_INVALID` in both versions. Nothing is charged in either
+case. The gateway refuses, before any work and without
 charging, an authorization with less than **120 seconds** left before its
 `validBefore` (`402 PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON`) or one that is
 not valid yet (`402 PAYMENT_AUTHORIZATION_NOT_YET_VALID`). Both answers carry

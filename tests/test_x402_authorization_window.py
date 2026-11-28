@@ -343,3 +343,68 @@ def test_minimum_lifetime_is_below_the_advertised_timeout(gw):
     from app.x402.dependency import AUTHORIZATION_MIN_REMAINING_SECONDS
     client, fac = gw("1,2")
     assert AUTHORIZATION_MIN_REMAINING_SECONDS < _offer(client)["maxTimeoutSeconds"]
+
+
+# --------------------------------------------------------------------------
+# Window values outside uint256 (review round 2 of #646)
+# --------------------------------------------------------------------------
+
+# '9' * 5000 is past Python's 4300-digit int() limit; 79 digits and 2**256
+# are past uint256. All fit in the v2 header limit and pass the v2 model.
+OUT_OF_RANGE = {"5000 digits": "9" * 5000, "79 digits": "1" + "0" * 78, "2**256": str(2 ** 256)}
+
+
+@pytest.mark.parametrize("value", OUT_OF_RANGE.values(), ids=OUT_OF_RANGE.keys())
+@pytest.mark.parametrize("field", ["validBefore", "validAfter"])
+@pytest.mark.parametrize("route", PATHS, ids=["main", "fallback"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_window_value_outside_uint256_is_refused_and_released(gw, version, route, field, value):
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    key = {"Idempotency-Key": f"k-range-{version}"}
+    auth = authorization(offer)
+    auth["validBefore"], auth["validAfter"] = str(NOW + 300), "0"
+    auth[field] = value
+
+    def send():
+        payload = v1_payload(offer, auth) if version == 1 else v2_payload(offer, auth)
+        return _send(client, route, {**header_for(version, payload), **key})
+
+    r = send()
+    assert r.status_code == 400, r.text[:500]
+    body = r.json()
+    assert body["code"] == "PAYMENT_HEADER_INVALID"
+    assert body["detail"]["fields"] == [f"payload.authorization.{field}"]
+    assert value not in r.text
+    assert v2h.RAN == []
+    assert "settle" not in fac.paths()
+    # Released: the same key and the same from + nonce, with a valid window.
+    auth[field] = str(NOW + 300) if field == "validBefore" else "0"
+    r = send()
+    assert r.status_code == 200, r.text
+    assert "Idempotent-Replayed" not in r.headers
+    assert v2h.RAN == ["paid"]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("route", PATHS, ids=["main", "fallback"])
+def test_uint256_max_is_still_accepted_on_both_paths(gw, version, route):
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    r = _send(client, route, _pay(version, offer, 2 ** 256 - 1))
+    assert r.status_code == 200, r.text
+    assert fac.paths() == ["verify", "settle"]
+
+
+def test_unexpected_error_in_the_check_still_releases(gw):
+    """No exception from the window check may leave the reservation or the key held."""
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    key = {"Idempotency-Key": "k-boom"}
+    headers = {**_pay(1, offer, NOW + 300), **key}
+    with patch("app.x402.dependency._authorization_window_refusal", side_effect=RuntimeError("boom")):
+        r = _send(client, FALLBACK, headers)
+    assert r.status_code == 500
+    r = _send(client, FALLBACK, headers)
+    assert r.status_code == 200, r.text
+    assert "Idempotent-Replayed" not in r.headers

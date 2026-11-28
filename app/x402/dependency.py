@@ -538,6 +538,28 @@ def _now() -> int:
     return int(time.time())
 
 
+# EIP-3009 validAfter and validBefore are uint256: at most 78 decimal digits.
+_UINT256_MAX = 2 ** 256 - 1
+_UINT256_MAX_DIGITS = len(str(_UINT256_MAX))
+
+
+def _uint256_or_none(value) -> Optional[int]:
+    """A window value as an int if it is a decimal string of a uint256, else None.
+
+    The length is checked before int(): a longer string would only waste
+    time, and past Python's integer string limit (4300 digits) int() raises
+    ValueError. Anything unexpected is None, the malformed case, so no
+    exception leaves the check.
+    """
+    try:
+        if not isinstance(value, str) or len(value) > _UINT256_MAX_DIGITS or not UINT_STRING_RE.match(value):
+            return None
+        number = int(value)
+        return number if number <= _UINT256_MAX else None
+    except Exception:
+        return None
+
+
 def _authorization_window_refusal(payment_payload, payment_requirements, version: int) -> Optional[HTTPException]:
     """The refusal of an authorization whose window cannot be used, else None.
 
@@ -545,16 +567,20 @@ def _authorization_window_refusal(payment_payload, payment_requirements, version
     payload.authorization. The v2 model already requires validAfter and
     validBefore to be decimal integer strings; the v1 model takes any string
     (it copies x402 1.0.0), so the same rule is applied here, failing closed:
-    a value that is not a plain decimal string ("0x...", "-1", "", " 1") is
-    400 PAYMENT_HEADER_INVALID, the answer v2 gives for it at decode and v1
-    for an X-PAYMENT it cannot use (#639). Otherwise a 402 for one that is not
+    a value that is not a plain decimal string ("0x...", "-1", "", " 1"), or
+    not a uint256 (more than 78 digits, or above 2**256 - 1, which the v2
+    model does not bound either), is 400 PAYMENT_HEADER_INVALID, the code v2 gives a non-decimal value at
+    decode and v1 an X-PAYMENT it cannot use (#639). Otherwise a 402 for one that is not
     valid yet or expires too soon.
     """
     auth = getattr(getattr(payment_payload, "payload", None), "authorization", None)
     raw = {"validAfter": getattr(auth, "valid_after", None),
            "validBefore": getattr(auth, "valid_before", None)}
-    malformed = [f"payload.authorization.{name}" for name, value in raw.items()
-                 if not (isinstance(value, str) and UINT_STRING_RE.match(value))]
+    parsed, malformed = {}, []
+    for name, value in raw.items():
+        parsed[name] = _uint256_or_none(value)
+        if parsed[name] is None:
+            malformed.append(f"payload.authorization.{name}")
     if malformed:
         header = PAYMENT_SIGNATURE_HEADER if version == 2 else X_PAYMENT_HEADER
         logger.warning(f"x402: refusing a payment authorization whose window is not decimal "
@@ -562,11 +588,11 @@ def _authorization_window_refusal(payment_payload, payment_requirements, version
         return HTTPException(status_code=400, detail={
             "code": "PAYMENT_HEADER_INVALID",
             "message": (f"The {header} payment is not well formed ({', '.join(malformed)}): "
-                        f"validAfter and validBefore must be non-negative integers encoded as "
-                        f"decimal strings. Nothing was charged."),
+                        f"validAfter and validBefore must be uint256 values (0 to 2**256 - 1) "
+                        f"written as decimal strings. Nothing was charged."),
             "fields": malformed,
         })
-    valid_after, valid_before = int(raw["validAfter"]), int(raw["validBefore"])
+    valid_after, valid_before = parsed["validAfter"], parsed["validBefore"]
     now = _now()
     if valid_after >= now:
         message = ("The payment authorization is not valid yet: its validAfter is not in the past. "
@@ -1032,8 +1058,16 @@ async def require_x402_payment(request: Request) -> None:
     # already have been charged, and settles at most once (a refusal there is
     # its 409), so it is never told to sign a new payment.
     if unknown_kind is None:
-        window_refusal = _authorization_window_refusal(payment_payload, payment_requirements,
-                                                       2 if paid_v2 else 1)
+        try:
+            window_refusal = _authorization_window_refusal(payment_payload, payment_requirements,
+                                                           2 if paid_v2 else 1)
+        except BaseException:
+            # Nothing was settled: never leave the reservation or the key held.
+            replay_guard.release(auth_key)
+            if idempotency_id is not None:
+                from app.x402.idempotency import idempotency_store
+                idempotency_store.abandon(*idempotency_id)
+            raise
         if window_refusal is not None:
             replay_guard.release(auth_key)
             if idempotency_id is not None:
