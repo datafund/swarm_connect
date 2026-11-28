@@ -665,6 +665,17 @@ async def upload_data(
                 data_bytes = signed_doc.raw_json.encode('utf-8')
                 content_type = "application/json"  # Signed documents are always JSON
                 logger.info(f"Document signed by notary, signatures count: {len(signed_doc.signatures)}")
+                # Signing re-serialises the document, so the stored bytes can
+                # outgrow the file checked above: hold them to the same limit.
+                if len(data_bytes) > max_size:
+                    raise HTTPException(
+                        status_code=413,
+                        detail={
+                            "code": "FILE_TOO_LARGE",
+                            "message": f"Signed document exceeds maximum size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
+                            "max_size_mb": settings.MAX_UPLOAD_SIZE_MB
+                        }
+                    )
                 # Counted once the signed document is stored, below: a success
                 # counted here, before the upload, let the Notarized Share KPI
                 # exceed 100% whenever a signed upload then failed (#518).
