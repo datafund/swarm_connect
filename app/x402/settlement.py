@@ -39,6 +39,7 @@ from app.core.io_lane import IOLane
 from app.core.atomic_io import StateLoadError, atomic_write_json, load_json_state, unreadable_state
 from app.core.config import settings
 from app.core.client_ip import get_client_ip
+from app.core.log_text import one_line
 from app.x402.audit import log_payment_failed, log_payment_settled
 from app.x402.networks import to_v1
 from app.x402.payment_headers import paid_version, paid_version_label
@@ -1196,7 +1197,9 @@ async def settle_payment(request: Request) -> None:
         result = checked_settlement(await _facilitator().settle(
             payment=payment, payment_requirements=facilitator_requirements(request)))
     except Exception as e:
-        logger.error(f"x402: settlement error before delivery: {type(e).__name__}: {e}", exc_info=True)
+        # Escaped and cut on the log line (#649); the audit record keeps it (#660).
+        logger.error(f"x402: settlement error before delivery: {one_line(f'{type(e).__name__}: {e}')}",
+                     exc_info=True)
         raise unknown_outcome(f"{type(e).__name__}: {e}")
     except BaseException as e:
         # Interrupted while waiting (CancelledError: a shutdown or a client
@@ -1216,7 +1219,7 @@ async def settle_payment(request: Request) -> None:
         # reason goes to the log and the audit record only; the 502 carries none.
         reason = getattr(result, "error_reason", None) or "unknown"
         tx = valid_transaction(getattr(result, "transaction", None))
-        logger.error(f"x402: settlement before delivery answered {reason!r} (tx={tx}); the "
+        logger.error(f"x402: settlement before delivery answered {one_line(reason, quote=True)} (tx={tx}); the "
                      f"transaction may have been sent, outcome unknown")
         raise unknown_outcome(f"facilitator reported {reason} (the transaction may have been sent)")
 
@@ -1226,7 +1229,7 @@ async def settle_payment(request: Request) -> None:
         if prior is not None:
             # Probably refused because the earlier attempt spent the nonce, but
             # the reason does not say so reliably: no 402, no `accepts`.
-            logger.warning(f"x402: settlement refused ({reason}) for an authorization whose "
+            logger.warning(f"x402: settlement refused ({one_line(reason, quote=True)}) for an authorization whose "
                            f"earlier settlement outcome is unknown")
             log_payment_settled(client_ip=client_ip, payer=payer, transaction_hash=None,
                                 network=to_v1(settings.X402_NETWORK), success=False, error_reason=reason,
@@ -1234,7 +1237,9 @@ async def settle_payment(request: Request) -> None:
             x402_settlements_total.labels(result="refused_after_unknown", version=paid_version_label(request)).inc()
             outcome_unknown.release(auth_key)    # nothing to resolve: the entry stays
             raise outcome_unknown_refusal(auth_key, reason, where="settle", request=request)
-        logger.warning(f"x402: settlement refused before delivery: {reason}")
+        # A definite refusal can still carry CR/LF: whitespace around the code
+        # is stripped before it is matched (settle_refusal_is_definite). #649.
+        logger.warning(f"x402: settlement refused before delivery: {one_line(reason, quote=True)}")
         log_payment_settled(client_ip=client_ip, payer=payer, transaction_hash=None,
                             network=to_v1(settings.X402_NETWORK), success=False, error_reason=reason,
                             nonce=request_nonce(request), x402_version=paid_version(request))

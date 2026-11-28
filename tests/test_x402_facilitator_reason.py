@@ -48,7 +48,9 @@ def _assert_hidden(r, placeholder=True):
 
 
 def _logged_in_full(caplog):
-    return any(RAW in rec.getMessage() for rec in caplog.records)
+    """The whole text, escaped on one log line (#649: CR/LF in facilitator
+    text no longer reach the log raw; RAW fits the 200-character cut)."""
+    return _logged_in_full_on_one_line(caplog)
 
 
 def _logged_in_full_on_one_line(caplog):
