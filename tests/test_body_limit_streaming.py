@@ -106,3 +106,123 @@ def test_chunked_body_with_no_content_type_is_capped():
     assert status == 413
     assert body["code"] == "BODY_TOO_LARGE"
     assert limit < receive.sent <= limit + PIECE
+
+
+# --- Every body is capped, not only JSON ones (#717) ---
+#
+# The middleware used to inspect a body only when its Content-Type said JSON or
+# was missing. FastAPI reads the whole body of a non-form route whatever the
+# Content-Type, so a chunked text/plain (or octet-stream, form, multipart ...)
+# body to a JSON route was buffered in full before the 422. 30 concurrent 20 MB
+# ones OOM-killed a 512 MB container in the #712 review.
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("content_type", [
+    "text/plain",
+    "application/octet-stream",
+    "application/x-www-form-urlencoded",
+    "application/x-tar",
+    "multipart/form-data; boundary=x",
+])
+def test_chunked_non_json_body_over_the_limit_is_refused(content_type):
+    limit = settings.MAX_JSON_BODY_BYTES
+    receive = CountingBody(20_000_000, PIECE)
+    status, body = call(app, "/api/v1/stamps/", receive,
+                        {"Content-Type": content_type, "Transfer-Encoding": "chunked"})
+    assert status == 413
+    assert body["code"] == "BODY_TOO_LARGE"
+    assert limit < receive.sent <= limit + PIECE
+
+
+def test_chunked_text_body_over_the_limit_is_refused_on_patch():
+    limit = settings.MAX_JSON_BODY_BYTES
+    receive = CountingBody(20_000_000, PIECE)
+    status, body = call(app, "/api/v1/stamps/" + "ab" * 32 + "/extend", receive,
+                        {"Content-Type": "text/plain", "Transfer-Encoding": "chunked"},
+                        method="PATCH")
+    assert (status, body["code"]) == (413, "BODY_TOO_LARGE")
+    assert limit < receive.sent <= limit + PIECE
+
+
+def test_text_content_length_over_the_limit_is_refused_unread():
+    receive = CountingBody(20_000_000, PIECE, refuse=True)
+    status, body = call(app, "/api/v1/stamps/", receive,
+                        {"Content-Type": "text/plain", "Content-Length": "20000000"})
+    assert (status, body["code"], receive.calls) == (413, "BODY_TOO_LARGE", 0)
+
+
+def _any_method_echo_app():
+    echo = FastAPI()
+
+    @echo.api_route("/echo", methods=["POST", "DELETE"])
+    async def handler(request: Request):
+        return {"length": len(await request.body())}
+
+    echo.add_middleware(BodyLimitMiddleware)
+    return echo
+
+
+def test_delete_with_a_body_and_no_content_type_is_capped(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_JSON_BODY_BYTES", 1000)
+    receive = CountingBody(100_000, 100)
+    status, body = call(_any_method_echo_app(), "/echo", receive,
+                        {"Transfer-Encoding": "chunked"}, method="DELETE")
+    assert (status, body["code"]) == (413, "BODY_TOO_LARGE")
+    assert 1000 < receive.sent <= 1100
+
+
+def test_non_json_body_within_the_limit_is_not_depth_scanned():
+    depth = settings.MAX_JSON_DEPTH + 50
+    nested = b"[" * depth + b"]" * depth
+    status, body = call(_any_method_echo_app(), "/echo", _serve(nested, 13),
+                        {"Content-Type": "text/plain", "Transfer-Encoding": "chunked"})
+    assert (status, body) == (200, {"length": len(nested)})
+
+
+def _upload_paths_app():
+    up = FastAPI()
+
+    @up.post("/api/v1/data/")
+    @up.post("/api/v1/data/manifest")
+    async def handler():
+        return {"ok": True}
+
+    up.add_middleware(BodyLimitMiddleware)
+    return up
+
+
+@pytest.mark.parametrize("path", ["/api/v1/data/", "/api/v1/data/manifest"])
+def test_multipart_upload_is_not_read_by_the_middleware(path):
+    receive = CountingBody(20_000_000, PIECE, refuse=True)
+    status, _ = call(_upload_paths_app(), path, receive,
+                     {"Content-Type": "multipart/form-data; boundary=x",
+                      "Transfer-Encoding": "chunked"})
+    assert (status, receive.calls) == (200, 0)
+
+
+def test_non_multipart_body_on_an_upload_path_is_capped(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_JSON_BODY_BYTES", 1000)
+    receive = CountingBody(100_000, 100)
+    status, body = call(_upload_paths_app(), "/api/v1/data/", receive,
+                        {"Content-Type": "text/plain", "Transfer-Encoding": "chunked"})
+    assert (status, body["code"]) == (413, "BODY_TOO_LARGE")
+
+
+def test_every_form_route_is_exempt_from_the_cap():
+    """A route that takes multipart and is missing from the exempt set would
+    have its uploads capped at MAX_JSON_BODY_BYTES. Read from the OpenAPI
+    schema: app.routes holds FastAPI's included-router wrappers, not routes."""
+    from app.middleware.body_limit import _MULTIPART_UPLOAD_PATHS
+    form_routes = {
+        path for path, ops in app.openapi()["paths"].items()
+        for op in ops.values()
+        if isinstance(op, dict)
+        and set(op.get("requestBody", {}).get("content", {}))
+        & {"multipart/form-data", "application/x-www-form-urlencoded"}
+    }
+    assert form_routes, "expected the data upload routes"
+    for path in form_routes:
+        assert path.rstrip("/") in _MULTIPART_UPLOAD_PATHS, path
+        assert path.rstrip("/") + "/" in _MULTIPART_UPLOAD_PATHS, path
