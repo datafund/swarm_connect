@@ -630,6 +630,8 @@ Reading a replaced container's logs during an incident: docs/mainnet-runbook.md 
 - `GRAFANA_CLOUD_LOKI_URL` — region-specific push URL, e.g. `https://logs-prod-NN.grafana.net/loki/api/v1/push`
 - `GRAFANA_CLOUD_LOKI_USERNAME` — Loki tenant id. **NOT the same number as the Prometheus one** — one stack has a different id per signal, and using the Prometheus id yields a 401 that reads like a bad token.
 
+The deploy writes them into compose's `/opt/swarm_connect/.env` (Alloy reads them there through `docker-compose.host.yml`); see "compose `.env`" under the deploy env-file section below (#720).
+
 If the two Loki secrets are absent the log pipeline reports unhealthy and drops logs; metrics are unaffected. Verified by running Alloy with the new config and no Loki credentials — the process stays up and all three log components evaluate cleanly.
 
 **The Docker socket.** Tailing container logs requires mounting `/var/run/docker.sock` into Alloy. That socket is a root-equivalent interface to the host, and `:ro` restricts writes to the socket *file*, not to the API reachable through it — anything able to execute inside that container can start a privileged one. Accepted here because Alloy is part of the same trusted stack running a config from this repository. Not a decision to copy elsewhere without re-making it.
@@ -903,6 +905,8 @@ Example from `deploy.yml`:
 ```
 
 To add a variable, add it in **both** steps, in two places each: an `env:` entry (`NAME: ${{ vars.NAME || 'default' }}`, or `secrets.NAME` for a secret) and the bare `NAME` at the same position in the settings list. `tests/test_deploy_env_injection.py` fails if the two lists differ, if a `${{` appears in `run:`, or if the written file stops matching the old heredoc's output for the settings that existed before #654.
+
+**The compose `.env` (#720).** The four `GRAFANA_CLOUD_*` secrets are written the same way by a separate step, `write compose env file`, whose `env:` holds only those four (no defaults: an unset secret writes `NAME=`, as before). It writes `$RUNNER_TEMP/swarm_connect_compose.env` (mode 600). The `deploy` step replaces the checkout, so it copies that file into `/opt/swarm_connect/.env` after the swap, then appends `/opt/swarm_connect_host.env` and `COMPOSE_PROJECT_NAME`. The secrets are kept out of the deploy step's own `env:` on purpose: every `docker compose` command there would get them in its shell environment, which compose prefers over `.env`. GitHub documents that the runner empties `$RUNNER_TEMP` at the start and end of each job. `tests/test_deploy_compose_env.py` checks the step and that the resulting `.env` is byte-identical to the old heredoc's for ordinary values.
 
 **When adding new features with env vars:**
 1. Add defaults to `app/core/config.py`
