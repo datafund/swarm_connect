@@ -920,22 +920,6 @@ async def require_x402_payment(request: Request) -> None:
                 "accepts": [payment_requirements.model_dump(by_alias=True)],
             },
         )
-    # An Idempotency-Key is scoped to the `from` of the authorization the
-    # facilitator verified. If the facilitator reports a different payer, that
-    # identity is not one to hand someone's stored result to.
-    verified_payer = getattr(verify_response, "payer", None)
-    if (request.headers.get("Idempotency-Key") is not None and verified_payer
-            and str(verified_payer).lower() != auth_key[0]):
-        logger.warning(f"x402: facilitator payer {verified_payer} differs from authorization signer")
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "x402Version": X402_VERSION,
-                "error": "Payment verification failed: payer does not match the authorization.",
-                "accepts": [payment_requirements.model_dump(by_alias=True)],
-            },
-        )
-
     # An authorization whose settlement got no answer AFTER its work ran (the
     # middleware fallback) never runs the work again, also once its
     # reservation has lapsed (#553). One whose settlement got no answer before
@@ -951,6 +935,29 @@ async def require_x402_payment(request: Request) -> None:
         logger.warning(f"x402: retry of an authorization whose settlement outcome is unknown "
                        f"after its work ran, from {client_ip}")
         raise outcome_unknown_refusal(auth_key, where="after_work", request=request)
+
+    # The verified payer becomes the owner of what this request buys, so it
+    # must be the wallet that signed the authorization (#647). Before #647
+    # this was checked only on a request with an Idempotency-Key; without one,
+    # a verify answer naming another wallet was settled and served. Now every
+    # paid request, in both x402 versions and on both settle paths, is refused
+    # here with the 402 the keyed path always gave (pinned by the v1 goldens).
+    # After the 409s above, so a retry that may have been charged is still
+    # told to check its nonce; before the reservation, the Idempotency-Key
+    # lookup and the #646 window check, so nothing is left to release.
+    # normalize_address: letter case and a missing 0x are not a difference.
+    # `payer` is an address here (checked above).
+    if normalize_address(payer) != auth_key[0]:
+        logger.warning(f"x402: facilitator reported payer {payer!r}, but the authorization is "
+                       f"signed by {auth_key[0]!r}; refused before settlement")
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "x402Version": X402_VERSION,
+                "error": "Payment verification failed: payer does not match the authorization.",
+                "accepts": [payment_requirements.model_dump(by_alias=True)],
+            },
+        )
 
     if not replay_guard.reserve(auth_key):
         logger.warning(f"x402: Payment authorization reused by {client_ip}")

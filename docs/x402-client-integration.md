@@ -666,7 +666,7 @@ What the gateway does with the key (payments with `X-PAYMENT` only; the free tie
 | The retry presents the same `X-PAYMENT` that paid for the original | `402`: sign a new payment. Only a new, unused authorization gets the stored result. Not when the original's settlement got no answer: that is the `409` `IDEMPOTENCY_KEY_SETTLEMENT_UNKNOWN` above |
 | The gateway cannot read or write its idempotency store (or its storage does not respond) | `503` `IDEMPOTENCY_UNAVAILABLE`. Not charged; retry later with the same key |
 
-Keys are scoped to the payer (the verified signer of `X-PAYMENT`), the method and the path, so another wallet's request with the same key is unaffected.
+Keys are scoped to the payer (the verified signer of `X-PAYMENT`), the method and the path, so another wallet's request with the same key is unaffected. The payer the facilitator reports at verify must be that signer, on every paid request with or without a key; if it is not, the request is refused with `402` "Payment verification failed: payer does not match the authorization." before anything is settled or run.
 
 What to know about the retry's payment:
 
@@ -715,6 +715,7 @@ If the gateway cannot read or write its record of these authorizations, every pa
 | "Insufficient balance" | Wallet lacks USDC | Fund wallet |
 | "Invalid signature" | Wrong private key or network | Check configuration |
 | "Payment verification failed" | Facilitator rejected | Check payment amount |
+| "Payment verification failed: payer does not match the authorization." | The facilitator verified the payment for a different wallet than the one that signed it. Checked on every paid request, with or without an `Idempotency-Key`. Nothing was settled or charged | Your payment is not at fault: retry later; if it repeats, report it to the gateway's support contact |
 | 409 `IDEMPOTENCY_KEY_IN_PROGRESS` | Retry of a paid request still running | Retry with the same key after `Retry-After` |
 | 409 `IDEMPOTENCY_KEY_SETTLEMENT_UNKNOWN` | The first payment's settlement returned no answer | This key cannot complete: it keeps answering `409` for 24 h. Check the nonce as in [Payment settlement errors](#payment-settlement-errors), then pay with a new key |
 | 409 `IDEMPOTENCY_KEY_DELIVERED_NOT_STORED` | The first request succeeded; its response was too large to replay | Look up the result; do not pay again |

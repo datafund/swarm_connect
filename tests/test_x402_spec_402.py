@@ -14,7 +14,7 @@ from x402.types import x402PaymentRequiredResponse
 from app.x402.dependency import require_x402_payment
 from app.x402.middleware import X402Middleware
 from app.x402.ratelimit import reset_rate_limiter
-from tests.test_x402_integration import OK_BALANCE, _configure
+from tests.test_x402_integration import OK_BALANCE, _configure, verify_as_signer
 
 
 async def handler():
@@ -85,8 +85,8 @@ def _full_app(verify_ok=True, settle_ok=True, free_tier=True):
         return {"ok": True}
 
     fac = MagicMock()
-    fac.verify = AsyncMock(return_value=VerifyResponse(isValid=verify_ok, invalidReason=None if verify_ok else "bad",
-                                                       payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"))
+    fac.verify = (verify_as_signer() if verify_ok else
+                  AsyncMock(return_value=VerifyResponse(isValid=False, invalidReason="bad", payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")))
     fac.settle = AsyncMock(return_value=SettleResponse(success=settle_ok, errorReason=None if settle_ok else "insufficient_funds"))
     app = FastAPI()
     paid = APIRouter(dependencies=[Depends(require_x402_payment)])
