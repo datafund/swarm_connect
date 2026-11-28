@@ -109,9 +109,9 @@ def _build_server_timing_header(timing_dict: dict) -> str:
 
 SNIFF_FULL_PARSE_BYTES = 1024 * 1024
 # Deepest nesting the sniff still parses as JSON (#707). json.loads recurses
-# once per level; CPython 3.12's C parser raised RecursionError at depth 9995
-# in the image (9998 on macOS), measured in the app process, and the download
-# answered 500.
+# once per level; CPython 3.12's C parser raised RecursionError at about 9994
+# to 9998 levels, depending on how deep the call stack already is; the same on
+# Linux and macOS (measured in the app process). The download answered 500.
 # Deeper content is served as not JSON. 1000 leaves a wide margin and matches
 # the upper bound of NOTARY_MAX_JSON_DEPTH.
 SNIFF_MAX_JSON_DEPTH = 1000

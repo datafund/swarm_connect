@@ -5,9 +5,9 @@ content, 200, instead of a RecursionError from the content-type sniff
 answered as 500 (#707).
 
 json.loads recurses once per level. On CPython 3.12 its C parser raises
-RecursionError at depth 9995 in the image and 9998 on macOS (measured in the
-app process, where py_ecc has raised the recursion limit to 100000); DEEP is
-well past both.
+RecursionError at about 9994 to 9998 levels, depending on how deep the call
+stack already is; the same on Linux and macOS (measured in the app process,
+where py_ecc has raised the recursion limit to 100000). DEEP is well past it.
 """
 import base64
 import json
