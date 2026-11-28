@@ -19,6 +19,10 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 
+# Keys that have appeared in public documentation: anyone could sign with them.
+_PUBLISHED_KEYS = frozenset({"1234567890abcdef" * 4})
+
+
 class SigningServiceError(Exception):
     """Base exception for signing service errors."""
     pass
@@ -62,6 +66,10 @@ class SigningService:
 
                 # Pad to 64 hex chars (32 bytes) if necessary
                 key_hex = key_hex.zfill(64)
+
+                if key_hex.lower() in _PUBLISHED_KEYS:
+                    raise ValueError("this key was published as a documentation example; "
+                                     "generate one with scripts/generate_notary_key.py")
 
                 # Add 0x prefix for eth_account
                 key_with_prefix = f'0x{key_hex}'

@@ -329,8 +329,8 @@ Always handle these error codes:
 # Enable notary signing
 NOTARY_ENABLED=true
 
-# Private key (64 hex characters, no 0x prefix)
-NOTARY_PRIVATE_KEY=1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
+# Private key (64 hex characters, no 0x prefix), from scripts/generate_notary_key.py
+NOTARY_PRIVATE_KEY=<your-generated-key>
 ```
 
 ### Generating a Notary Key
