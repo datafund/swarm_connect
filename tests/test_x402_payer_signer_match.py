@@ -153,16 +153,28 @@ def test_after_work_unknown_outcome_keeps_its_409(gw, version):
     assert "settle" not in fac.paths()
 
 
+@pytest.mark.parametrize("keyed", KEYED, ids=["no-key", "key"])
 @pytest.mark.parametrize("version", VERSIONS)
-def test_before_work_unknown_outcome_retry_with_other_payer_is_not_settled(gw, version):
+def test_before_work_unknown_outcome_retry_with_other_payer_gets_its_409(gw, version, keyed):
+    """A retry whose earlier settlement before its work got no answer may
+    already have been charged: never a payable 402, its 409 as for a refusal
+    at verify, and nothing is settled."""
     from app.x402.settlement import BEFORE_WORK, outcome_unknown
     client, fac = gw("1,2")
     offer = _offer(client)
     nonce = nonce_hex("4b")
     outcome_unknown.add((PAYER.lower(), nonce), BEFORE_WORK)
     fac.verify = {"isValid": True, "payer": OTHER}
-    r = _send(client, MAIN, _headers(version, offer, nonce=nonce))
-    _assert_mismatch(r, fac)
+    r = _send(client, MAIN, _headers(version, offer, nonce=nonce, key="k-647-bw" if keyed else None))
+    assert r.status_code == 409, r.text
+    detail = r.json()["detail"]
+    assert detail["code"] == "PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN"
+    assert detail["nonce"] == nonce
+    assert "accepts" not in r.json() and "accepts" not in detail
+    assert "PAYMENT-REQUIRED" not in r.headers
+    assert v2h.RAN == []
+    assert fac.paths() == ["verify"]
+    assert outcome_unknown.contains((PAYER.lower(), nonce))      # still remembered
 
 
 def test_mismatch_is_logged_with_both_addresses(gw, caplog):
@@ -176,9 +188,65 @@ def test_mismatch_is_logged_with_both_addresses(gw, caplog):
 
 
 @pytest.mark.parametrize("version", VERSIONS)
+def test_other_payer_is_refused_on_the_pool(gw, version):
+    """The pool's optional payment (settle_payment_if_offered) is checked the same way."""
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    fac.verify = {"isValid": True, "payer": OTHER}
+    r = _send(client, v2h.POOL, _headers(version, offer))
+    _assert_mismatch(r, fac)
+
+
+@pytest.mark.parametrize("spelling", [PAYER.upper().replace("0X", "0x"), PAYER[2:], PAYER[2:].upper()],
+                         ids=["upper", "no-0x", "no-0x-upper"])
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("route", PATHS, ids=["main", "fallback"])
+def test_the_canonical_signer_is_the_payer_from_here_on(gw, monkeypatch, route, version, spelling):
+    """Accepted in another spelling, the payer handed on is the canonical
+    signer: in request.state, the audit records and the receipt."""
+    from app.x402.audit import read_audit_log
+    seen = []
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    fac.verify = {"isValid": True, "payer": spelling}
+    start = len(read_audit_log(max_entries=100000))
+    real_settle = v2h.settle_payment
+
+    async def settle_and_note(request):     # what the main route's handler sees
+        seen.append(getattr(request.state, "x402_payer", None))
+        await real_settle(request)
+
+    monkeypatch.setattr(v2h, "settle_payment", settle_and_note)
+    r = _send(client, route, _headers(version, offer, key="k-647-canon"))
+    assert r.status_code == 200, r.text
+    assert seen == ([PAYER.lower()] if route == MAIN else [])
+    everything = read_audit_log(max_entries=100000)          # most recent first
+    events = everything[:len(everything) - start]
+    wallets = {e.get("wallet_address") for e in events if e.get("event_type") in
+               ("payment_settled", "payment_delivered")}
+    assert wallets == {PAYER.lower()}, events
+    if version == 2:
+        from app.x402 import codec_v2
+        receipt = codec_v2.decode_payment_response(r.headers[receipt_header(2)])
+        assert receipt.payer == PAYER.lower()
+
+
+@pytest.mark.parametrize("version", VERSIONS)
 def test_matching_payer_is_served(gw, version):
     client, fac = gw("1,2")
     offer = _offer(client)
     r = _send(client, FALLBACK, _headers(version, offer))
     assert r.status_code == 200, r.text
     assert fac.paths() == ["verify", "settle"]
+
+
+def test_receipt_keeps_the_signed_spelling_of_the_canonical_payer():
+    """x402_payer is stored lowercase (#647); the v2 receipt names the wallet as
+    the client signed it, checksum case included."""
+    from types import SimpleNamespace
+    from app.x402.middleware import _receipt_payer
+    checksummed = "0x" + "A1" * 10 + "a1" * 10
+    auth = SimpleNamespace(from_=checksummed)
+    payment = SimpleNamespace(exact_payload=SimpleNamespace(authorization=auth))
+    state = SimpleNamespace(x402_payer=checksummed.lower(), x402_payment=payment)
+    assert _receipt_payer(SimpleNamespace(state=state)) == checksummed
