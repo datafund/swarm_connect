@@ -1,0 +1,130 @@
+"""A batch listing of an unexpected shape is a failed read, not an empty node.
+
+Bee can answer GET /batches with HTTP 200 and a body that is neither a list nor
+{"batches": [...]}. Read as an empty list, it told the pool that every batch it
+holds had left the node: the pool dropped them, deleted their ownership records
+and bought a full reserve again. An HTTP error already pauses the pool; an
+unexpected shape must do the same.
+
+Bee is faked in process with httpx2.MockTransport; no socket is opened.
+"""
+import asyncio
+import json
+
+import httpx2
+import pytest
+
+from app.core.config import settings
+from app.services import stamp_pool as stamp_pool_module
+from app.services.stamp_ownership import POOL_OWNER, stamp_ownership_manager
+from app.services.stamp_pool import StampPoolManager
+
+A, B = "a" * 64, "b" * 64
+DEPTH = 17
+
+
+class FakeNode:
+    def __init__(self, held, batches_shape):
+        self.held = list(held)
+        self.batches_shape = batches_shape
+
+    def _global(self, b):
+        return {"batchID": b, "value": "1000", "start": 1, "depth": DEPTH, "bucketDepth": 16,
+                "immutable": False, "batchTTL": 604800}
+
+    def _local(self, b):
+        return {"batchID": b, "utilization": 0, "usable": True, "label": "", "depth": DEPTH,
+                "amount": "1000", "bucketDepth": 16, "blockNumber": 1, "immutableFlag": False,
+                "exists": True, "batchTTL": 604800}
+
+    def handler(self, request):
+        path = request.url.path
+        if path == "/batches":
+            shape = self.batches_shape
+            if shape == "ok":
+                return httpx2.Response(200, json={"batches": [self._global(b) for b in self.held]})
+            if shape == "null":
+                return httpx2.Response(200, json={"batches": None})
+            if shape == "message":
+                return httpx2.Response(200, json={"code": 200, "message": "node is starting"})
+            if shape == "text":
+                return httpx2.Response(200, json="starting")
+            return httpx2.Response(503, json={"code": 503, "message": "syncing"})
+        if path == "/stamps":
+            return httpx2.Response(200, json={"stamps": [self._local(b) for b in self.held]})
+        if path.startswith("/stamps/"):
+            return httpx2.Response(200, json=self._local(path.rsplit("/", 1)[1]))
+        return httpx2.Response(404, json={"message": "not found"})
+
+    def client(self):
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(self.handler))
+
+
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "STAMP_POOL_ENABLED", True)
+    monkeypatch.setattr(settings, "STAMP_OWNERSHIP_FILE", str(tmp_path / "stamp_owners.json"))
+    monkeypatch.setattr(settings, "STAMP_POOL_RESERVE_SMALL", 2)
+    monkeypatch.setattr(settings, "STAMP_POOL_RESERVE_MEDIUM", 0)
+    monkeypatch.setattr(settings, "STAMP_POOL_RESERVE_LARGE", 0)
+    stamp_ownership_manager._registry = {}
+    real_sleep = asyncio.sleep
+
+    async def no_wait(_seconds):
+        await real_sleep(0)
+
+    monkeypatch.setattr(stamp_pool_module.asyncio, "sleep", no_wait)
+
+    def _start(shape, restart=False):
+        state_file = str(tmp_path / "pool_state.json")
+        mgr = StampPoolManager(state_file=state_file)
+        mgr.add_stamp_to_pool(A, DEPTH, 1000, 604800)
+        mgr.add_stamp_to_pool(B, DEPTH, 1000, 604800)
+        if restart:
+            mgr = StampPoolManager(state_file=state_file)
+        node = FakeNode([A, B], shape)
+        client = node.client()
+        monkeypatch.setattr("app.services.swarm_api.get_client", lambda: client)
+        monkeypatch.setattr("app.services.http_client.get_client", lambda: client)
+        bought = []
+
+        async def buy(depth, max_retries=3):
+            batch_id = f"{len(bought) + 1:064x}"
+            bought.append(batch_id)
+            mgr.add_stamp_to_pool(batch_id=batch_id, depth=depth, amount=1000, ttl=604800)
+            return batch_id
+
+        monkeypatch.setattr(mgr, "_purchase_stamp", buy)
+        return mgr, bought, state_file
+
+    return _start
+
+
+def _owner(batch_id):
+    record = stamp_ownership_manager.get_stamp_info(batch_id)
+    return None if record is None else record.get("owner")
+
+
+def _assert_paused_and_untouched(mgr, bought, results, state_file, restart):
+    assert results.get("skipped") is True
+    assert mgr._last_sync_ok is False
+    assert bought == []
+    if not restart:
+        assert set(mgr._pool) == {A, B}
+    assert _owner(A) == POOL_OWNER and _owner(B) == POOL_OWNER
+    with open(state_file) as f:
+        assert json.load(f) == sorted([A, B])
+
+
+def test_a_well_formed_listing_keeps_both_batches(start):
+    mgr, bought, state_file = start("ok")
+    results = asyncio.run(mgr.check_and_replenish())
+    assert set(mgr._pool) == {A, B} and bought == [] and results["stamps_purchased"] == 0
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["running", "after_restart"])
+@pytest.mark.parametrize("shape", ["null", "message", "text", "503"])
+def test_unexpected_listing_shape_pauses_the_pool_like_an_error(start, shape, restart):
+    mgr, bought, state_file = start(shape, restart=restart)
+    results = asyncio.run(mgr.check_and_replenish())
+    _assert_paused_and_untouched(mgr, bought, results, state_file, restart)

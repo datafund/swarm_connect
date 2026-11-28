@@ -63,10 +63,10 @@ async def get_all_stamps() -> List[Dict[str, Any]]:
 
     Returns:
         A list of dictionaries, each representing a stamp batch.
-        Returns an empty list if the request fails or no stamps are found.
 
     Raises:
         httpx2.HTTPError: If the HTTP request to the Swarm API fails.
+        ValueError: If the body is not a list or {"batches": [...]}.
     """
     api_url = urljoin(str(settings.SWARM_BEE_API_URL), "batches")
     try:
@@ -75,20 +75,13 @@ async def get_all_stamps() -> List[Dict[str, Any]]:
         response.raise_for_status()
 
         data = response.json()
-        if isinstance(data, dict) and "batches" in data:
-            # Handle potential API structure variations, ensure it's a list
-            batches = data.get("batches")
-            if isinstance(batches, list):
-                 return batches
-            else:
-                logger.warning(f"Swarm API response 'batches' field is not a list: {type(batches)}")
-                return []
-        elif isinstance(data, list):
-             # Handle case where API directly returns a list
-             return data
-        else:
-             logger.warning(f"Unexpected data structure from Swarm API: {type(data)}")
-             return []
+        # A body of any other shape is a failed read, not an empty node: read
+        # as [], it told the pool every batch it holds had gone.
+        if isinstance(data, dict) and isinstance(data.get("batches"), list):
+            return data["batches"]
+        if isinstance(data, list):
+            return data
+        raise ValueError(f"Unexpected /batches response shape from Swarm API: {type(data).__name__}")
 
 
     except httpx2.HTTPError as e:
