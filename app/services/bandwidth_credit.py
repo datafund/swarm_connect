@@ -98,6 +98,9 @@ class BandwidthCreditManager:
         self._token_index: Dict[str, str] = {}
         self._lock = Lock()
         self._state_file = state_file
+        # Every write saves the whole ledger, so none may happen before the
+        # file has been read: see _ensure_loaded.
+        self._loaded = False
 
     def _get_state_file_path(self) -> str:
         """Get the state file path, using override or settings."""
@@ -142,6 +145,15 @@ class BandwidthCreditManager:
             for addr, entry in self._balances.items()
             if entry.get("token")
         }
+        self._loaded = True
+
+    def _ensure_loaded(self):
+        """Read the file before the first write; call with self._lock held.
+
+        Raises StateLoadError for an unreadable file, so the write is refused.
+        """
+        if not self._loaded:
+            self._load_state()
 
     def credit(self, address: str, bytes_amount: int) -> int:
         """
@@ -164,6 +176,7 @@ class BandwidthCreditManager:
 
         key = self._normalize(address)
         with self._lock:
+            self._ensure_loaded()
             entry = self._balances.get(key) or {
                 "balance_bytes": 0,
                 "total_topped_up_bytes": 0,
@@ -200,6 +213,7 @@ class BandwidthCreditManager:
 
         key = self._normalize(address)
         with self._lock:
+            self._ensure_loaded()
             entry = self._balances.get(key)
             current = int(entry.get("balance_bytes", 0)) if entry else 0
             if current < bytes_amount:
@@ -262,6 +276,7 @@ class BandwidthCreditManager:
             raise ValueError("address is required")
         key = self._normalize(address)
         with self._lock:
+            self._ensure_loaded()
             entry = self._balances.get(key)
             if entry is None:
                 entry = {

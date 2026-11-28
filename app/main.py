@@ -57,11 +57,11 @@ async def lifespan(app: FastAPI):
     stamp_ownership_manager.load_on_startup()
     logger.info("Stamp ownership registry loaded")
 
-    # Load bandwidth credit ledger so prepaid balances survive restarts
-    if settings.CHUNK_UPLOAD_ENABLED:
-        from app.services.bandwidth_credit import bandwidth_credit_manager
-        bandwidth_credit_manager.load_on_startup()
-        logger.info("Bandwidth credit ledger loaded")
+    # Load bandwidth credit ledger so prepaid balances survive restarts. Loaded
+    # with chunk upload off too: a replayed credit top-up can still write it.
+    from app.services.bandwidth_credit import bandwidth_credit_manager
+    bandwidth_credit_manager.load_on_startup()
+    logger.info("Bandwidth credit ledger loaded")
 
     # Start stamp pool background task if enabled
     if settings.STAMP_POOL_ENABLED:
