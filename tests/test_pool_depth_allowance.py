@@ -150,7 +150,7 @@ def test_one_client_cannot_take_a_whole_origin_bucket(pool, monkeypatch):
     monkeypatch.setattr(settings, "POOL_ALLOWANCE_PER_IP", 2)
     monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
     pool.inventory["available"] = [17]
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))   # a peer in TRUSTED_PROXY_CIDRS (#723)
 
     def take(ip):
         return client.post("/api/v1/pool/acquire", json={"size": "small"},
@@ -268,7 +268,7 @@ def test_per_client_limit_groups_an_ipv6_client_by_its_64(pool, monkeypatch):
     monkeypatch.setattr(settings, "POOL_DEFAULT_DAILY_ALLOWANCE", 10)
     monkeypatch.setattr(settings, "POOL_ALLOWANCE_PER_IP", 1)
     pool.inventory["available"] = [17]
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))   # a peer in TRUSTED_PROXY_CIDRS (#723)
     first = client.post("/api/v1/pool/acquire", json={"size": "small"},
                         headers={"X-Forwarded-For": "2001:db8:1:2::a"})
     second = client.post("/api/v1/pool/acquire", json={"size": "small"},

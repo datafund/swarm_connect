@@ -162,7 +162,8 @@ def _caller_from_scope(scope: Scope, headers: Headers) -> str:
     """The caller address, using the same forwarded-header rules as the limits.
 
     get_client_ip takes a Request, and constructing one per response purely to
-    read headers is wasteful, so the same TRUSTED_PROXY_HOPS logic is reached
+    read headers is wasteful, so the same TRUSTED_PROXY_HOPS and
+    TRUSTED_PROXY_CIDRS logic is reached
     through a minimal stand-in rather than duplicated here — duplicating it is
     how the two copies in #333 came to disagree.
     """
