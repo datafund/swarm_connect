@@ -123,12 +123,11 @@ class PoolAllowanceTracker:
             data = load_json_state(path)
             if data is None:
                 return
-            if "day" not in data:
-                logger.warning("Pool allowance state %s has no day; ignoring it", path)
-                return
+            if not isinstance(data.get("day"), str):
+                raise unreadable_state(path, "day must be a date string")
             if data["day"] != self._day:
                 return
-            used = data.get("used", {})
+            used = data.get("used")
             if not isinstance(used, dict) or not all(
                 isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in used.values()
             ):

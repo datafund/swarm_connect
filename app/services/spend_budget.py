@@ -140,12 +140,11 @@ class SpendBudgetTracker:
             data = load_json_state(path)
             if data is None:
                 return
-            if "day" not in data:
-                logger.warning("Spend budget state %s has no day; ignoring it", path)
-                return
+            if not isinstance(data.get("day"), str):
+                raise unreadable_state(path, "day must be a date string")
             if data["day"] != self._day:
                 return
-            spent = data.get("spent", {})
+            spent = data.get("spent")
             if not isinstance(spent, dict) or not all(_is_amount(v) for v in spent.values()):
                 raise unreadable_state(path, "spent must map callers to non-negative numbers")
         except StateLoadError as e:

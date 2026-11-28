@@ -1688,6 +1688,8 @@ class StampPoolManager:
         try:
             with open(path) as f:
                 raw = json.load(f)
+            if not isinstance(raw, list):
+                raise ValueError(f"expected a JSON list, got {type(raw).__name__}")
             cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
             return [t for t in (datetime.fromisoformat(x) for x in raw) if t > cutoff]
         except FileNotFoundError:
