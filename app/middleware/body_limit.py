@@ -2,13 +2,13 @@
 """
 Request body size and JSON depth limiting middleware.
 
-Protects against denial-of-service attacks using oversized or deeply
-nested JSON payloads. Deeply nested JSON (100+ levels) can cause
-Python's json parser to consume excessive CPU/memory, hanging the
-event loop.
+Protects against denial-of-service attacks using oversized request bodies
+of any Content-Type (#717) or deeply nested JSON payloads. Deeply nested
+JSON (100+ levels) can cause Python's json parser to consume excessive
+CPU/memory, hanging the event loop.
 
 Configuration (app/core/config.py):
-- MAX_JSON_BODY_BYTES: Maximum JSON body size (default 1 MB)
+- MAX_JSON_BODY_BYTES: Maximum body size for every non-upload request (default 1 MB)
 - MAX_JSON_DEPTH: Maximum nesting depth (default 20)
 """
 import logging
@@ -44,6 +44,22 @@ def _check_nesting_depth(data: bytes, max_depth: int) -> bool:
 # redirects). Exact paths: other spellings are not the route.
 _CHUNK_UPLOAD_PATHS = {f"{settings.API_V1_STR}/chunks", f"{settings.API_V1_STR}/chunks/"}
 
+# The routes that take multipart file uploads, with and without the trailing
+# slash. Exact paths, like the chunk route; tests/test_body_limit_streaming.py
+# requires every form route of the app to be listed here.
+_MULTIPART_UPLOAD_PATHS = {
+    f"{settings.API_V1_STR}{path}{slash}"
+    for path in ("/data", "/data/manifest") for slash in ("", "/")
+}
+
+
+def _too_large(max_bytes: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=413,
+        content=_error("BODY_TOO_LARGE", f"Request body too large. "
+                       f"Maximum size is {max_bytes} bytes."),
+    )
+
 
 async def _read_capped(request: Request, max_bytes: int):
     """The request body, or None as soon as it is over max_bytes.
@@ -66,9 +82,12 @@ class BodyLimitMiddleware(BaseHTTPMiddleware):
     """
     Middleware to limit request body size and JSON nesting depth.
 
-    Only inspects requests with Content-Type: application/json.
-    File uploads (multipart/form-data) are not affected — those are
-    governed by MAX_UPLOAD_SIZE_MB at the endpoint level.
+    Every request body is capped at MAX_JSON_BODY_BYTES, whatever its
+    Content-Type (#717): FastAPI reads the whole body of a route that does not
+    take a form, whatever the Content-Type says, before it rejects the type.
+    Exempt are chunk uploads (their own cap, #696) and multipart uploads to the
+    form upload routes (MAX_UPLOAD_SIZE_MB at the endpoint). The depth check
+    runs only on bodies parsed as JSON.
     """
 
     async def dispatch(self, request: Request, call_next):
@@ -80,15 +99,21 @@ class BodyLimitMiddleware(BaseHTTPMiddleware):
 
         content_type = (request.headers.get("content-type") or "").lower()
 
-        # JSON bodies, including +json types and requests with no Content-Type
-        # at all: FastAPI parses a body without one as JSON, so skipping those
-        # left the size and depth limits open (#354). Multipart uploads and
-        # octet-stream chunks carry their own limits and are not inspected.
-        is_json = "json" in content_type
-        if content_type and not is_json:
+        # File uploads, only on the routes that take them. Multipart sent to
+        # any other route is read whole by FastAPI, so it is capped below.
+        if (content_type.startswith("multipart/form-data")
+                and request.url.path in _MULTIPART_UPLOAD_PATHS):
             return await call_next(request)
-        if not content_type and request.method in ("GET", "HEAD", "OPTIONS", "DELETE"):
+
+        # No Content-Type on a method that carries no body. DELETE is not
+        # exempt: a DELETE route with a body would be parsed as JSON.
+        if not content_type and request.method in ("GET", "HEAD", "OPTIONS"):
             return await call_next(request)
+
+        # FastAPI parses a body with no Content-Type as JSON (#354), so those
+        # get the depth check too. Other types never do: their bytes are not
+        # JSON, and only the size applies (#717).
+        is_json = "json" in content_type or not content_type
 
         max_bytes = settings.MAX_JSON_BODY_BYTES
         max_depth = settings.MAX_JSON_DEPTH
@@ -99,14 +124,10 @@ class BodyLimitMiddleware(BaseHTTPMiddleware):
             try:
                 if int(content_length) > max_bytes:
                     logger.warning(
-                        f"JSON body rejected: Content-Length {content_length} "
+                        f"Request body rejected: Content-Length {content_length} "
                         f"exceeds limit of {max_bytes} bytes"
                     )
-                    return JSONResponse(
-                        status_code=413,
-                        content=_error("BODY_TOO_LARGE", f"Request body too large. "
-                                       f"Maximum size for JSON is {max_bytes} bytes."),
-                    )
+                    return _too_large(max_bytes)
             except ValueError:
                 pass
 
@@ -116,14 +137,10 @@ class BodyLimitMiddleware(BaseHTTPMiddleware):
         body = await _read_capped(request, max_bytes)
 
         if body is None:
-            logger.warning(f"JSON body rejected: over the limit of {max_bytes} bytes")
-            return JSONResponse(
-                status_code=413,
-                content=_error("BODY_TOO_LARGE", f"Request body too large. "
-                               f"Maximum size for JSON is {max_bytes} bytes."),
-            )
+            logger.warning(f"Request body rejected: over the limit of {max_bytes} bytes")
+            return _too_large(max_bytes)
 
-        if body and not _check_nesting_depth(body, max_depth):
+        if is_json and body and not _check_nesting_depth(body, max_depth):
             logger.warning(f"JSON body rejected: nesting depth exceeds {max_depth} levels")
             return JSONResponse(
                 status_code=400,
