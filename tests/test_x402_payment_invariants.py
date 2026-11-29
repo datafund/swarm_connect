@@ -2,6 +2,7 @@
 
 - The Idempotency-Key store never frees a key whose payment was taken (cap)
   and never lets a request whose claim has lapsed settle.
+- A final result reported while its request was still open is kept.
 """
 import asyncio
 import base64
@@ -26,6 +27,7 @@ from app.x402.settlement import settle_payment
 ALICE = "0x" + "a1" * 20
 PAY_TO = "0x" + "c3" * 20
 PATH = "/api/v1/stamps/"
+FINAL = json.dumps({"batchID": "ab" * 32, "message": "Postage stamp purchased successfully"}).encode()
 
 
 def pay(payer=ALICE):
@@ -169,3 +171,17 @@ def test_request_whose_key_was_claimed_by_a_retry_does_not_settle(fac, monkeypat
     first, second = asyncio.run(run())
     assert first.status_code == 503 and second.status_code == 201
     assert fac.settle.await_count == 1 and len(bought) == 1
+
+
+def test_final_result_reported_while_the_request_was_open_survives_its_failure(fac):
+    async def report_then_fail(request, body):
+        idem.resolve_idempotent_result(request.state.x402_idempotency_id, 201, FINAL)
+        raise HTTPException(status_code=500, detail="request ended without a 2xx")
+
+    app, _ = _stand_in(fac, after_settle=report_then_fail)
+    c = TestClient(app, raise_server_exceptions=False)
+    assert _keyed(c, "k1").status_code == 500
+    retry = _keyed(c, "k1")
+    assert retry.status_code == 201 and retry.content == FINAL
+    assert retry.headers["Idempotent-Replayed"] == "true"
+    assert fac.settle.await_count == 1

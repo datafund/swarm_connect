@@ -618,10 +618,17 @@ class IdempotencyStore:
             return
         with self._lock:
             pending = self._pending.get(eid)
-            if pending is not None and pending[2] == token:
-                del self._pending[eid]
-                self._resolved.pop(eid, None)
-                self._versions.pop(eid, None)
+            if pending is None or pending[2] != token:
+                return
+            del self._pending[eid]
+            resolved = self._resolved.pop(eid, None)
+            self._versions.pop(eid, None)
+            # A final result reported while the request was open is kept.
+            entry = self._entries.get(eid)
+            if resolved is None or entry is None:
+                return
+            self._resolve_entry_locked(entry, *resolved)
+        self._after_change("background")
 
     def reset(self) -> None:
         with self._lock:
