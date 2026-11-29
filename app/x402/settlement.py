@@ -907,7 +907,10 @@ def settle_refusal_is_definite(reason, transaction) -> bool:
             return False     # something was broadcast
         if not isinstance(reason, str) or len(reason) > 256:
             return False
-        code = reason.strip().lower()
+        code = reason.strip()
+        if not code.isascii():
+            return False     # Unicode lower-casing could map it into the ASCII code alphabet
+        code = code.lower()
         return bool(_FACILITATOR_CODE_RE.fullmatch(code)) and code in DEFINITE_SETTLE_REFUSALS
     except Exception:
         return False

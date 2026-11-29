@@ -5,6 +5,7 @@
 - A final result reported while its request was still open is kept.
 - A stamp extension spends the amount that was priced.
 - The offer in micro-units is the exact price, not one below it.
+- A settle refusal is definite only for an ASCII listed code.
 """
 import asyncio
 import base64
@@ -26,7 +27,7 @@ from app.x402.idempotency import IdempotencyStore, entry_id, idempotency_store
 from app.x402.middleware import X402Middleware
 from app.x402.models_v1 import SettleResponse, VerifyResponse
 from app.x402.ratelimit import reset_rate_limiter
-from app.x402.settlement import settle_payment
+from app.x402.settlement import settle_payment, settle_refusal_is_definite
 from tests.x402_v2_builders import authorization, header_for, v1_payload
 
 ALICE = "0x" + "a1" * 20
@@ -245,3 +246,14 @@ def test_offer_in_micro_units_is_the_exact_price(x402_on, monkeypatch):
         r = TestClient(_gateway(f, chunks.router, "/api/v1/chunks")).post("/api/v1/chunks/credit?mb=107")
     assert r.status_code == 402
     assert r.json()["detail"]["accepts"][0]["maxAmountRequired"] == "16050"
+
+
+# --- settle refusal classification ------------------------------------------
+
+
+def test_settle_refusal_with_a_non_ascii_reason_is_not_definite():
+    listed = "invalid_exact_evm_token_name_mismatch"
+    assert settle_refusal_is_definite(listed, None) is True
+    kelvin = listed.replace("k", "K")      # KELVIN SIGN lower-cases to "k"
+    assert kelvin.lower() == listed
+    assert settle_refusal_is_definite(kelvin, None) is False
