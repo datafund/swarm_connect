@@ -172,6 +172,7 @@ Notary signing (optional):
 - `NOTARY_ENABLED`: Enable notary signing feature (default: `false`)
 - `NOTARY_PRIVATE_KEY`: Hex-encoded Ethereum private key for signing (64 characters, no 0x prefix). Generate with `python scripts/generate_notary_key.py`
 - `NOTARY_MAX_JSON_DEPTH`: Deepest nesting of objects and arrays accepted in a `sign=notary` document (default: `64`; 1 to 1000, else startup fails). Checked on the bytes before parsing by `app/core/json_depth.py` (shared with the body-limit middleware), so a deeper document gets `400 JSON_TOO_DEEP` before payment instead of a `RecursionError` 500 (#695). A `RecursionError` while parsing or re-encoding the document is answered the same way, as a fallback. Note: eth_account's py_ecc raises the interpreter's recursion limit to 100000 at import, process-wide
+  - Downloads (#707): the content-type sniff of `GET /data/{ref}` and `/data/{ref}/json` checks the same way before parsing; content nested deeper than `SNIFF_MAX_JSON_DEPTH = 1000` (a constant in `data.py`, not a setting), or that still raises `RecursionError`, is served as not JSON (`text/plain` for UTF-8) with 200, never 500. The C parser raised at about 9994 to 9998 levels, depending on how deep the call stack already is; the same on Linux and macOS
 
 CORS (browser access):
 - `CORS_ALLOWED_ORIGINS`: Allowed origins, `*` for all or comma-separated list (default: `*`)
