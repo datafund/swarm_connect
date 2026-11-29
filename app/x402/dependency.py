@@ -158,6 +158,11 @@ async def _calculate_price_for_request(request: Request) -> dict:
             duration_hours=parsed.duration_hours, amount=parsed.amount,
         )
         what = f"{parsed.amount} PLUR/chunk" if parsed.amount is not None else f"{parsed.duration_hours or 25}h"
+        # The handler tops up exactly this amount, as a purchase does (#361).
+        details = quote.get("details") or {}
+        if "amount" in details:
+            request.state.x402_priced_extension = {"batch_id": batch_id, "depth": depth,
+                                                   "amount": details["amount"]}
         return {
             "price_usd": quote["price_usd"],
             "description": f"Extend stamp (depth {depth}, {what})",

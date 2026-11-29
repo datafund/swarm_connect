@@ -1234,6 +1234,12 @@ async def extend_stamp(
                         "minimum_amount": minimum,
                     },
                 )
+        elif (getattr(request.state, "x402_mode", None) == "paid"
+              and (priced := getattr(request.state, "x402_priced_extension", None))
+              and priced["batch_id"] == stamp_id and priced["depth"] == stamp_depth):
+            # A paid top-up adds exactly the amount its price was computed for,
+            # not one recalculated from a later chain-price read (as #361 for purchases).
+            amount = priced["amount"]
         else:
             # Calculate amount from duration (default 25 hours)
             duration_hours = extension_request.duration_hours or 25

@@ -3,6 +3,7 @@
 - The Idempotency-Key store never frees a key whose payment was taken (cap)
   and never lets a request whose claim has lapsed settle.
 - A final result reported while its request was still open is kept.
+- A stamp extension spends the amount that was priced.
 """
 import asyncio
 import base64
@@ -17,16 +18,20 @@ from fastapi.testclient import TestClient
 
 import app.x402.idempotency as idem
 from app.core.config import settings
+from app.services import swarm_api
 from app.x402.dependency import require_x402_payment
 from app.x402.idempotency import IdempotencyStore, entry_id, idempotency_store
 from app.x402.middleware import X402Middleware
 from app.x402.models_v1 import SettleResponse, VerifyResponse
 from app.x402.ratelimit import reset_rate_limiter
 from app.x402.settlement import settle_payment
+from tests.x402_v2_builders import authorization, header_for, v1_payload
 
 ALICE = "0x" + "a1" * 20
 PAY_TO = "0x" + "c3" * 20
 PATH = "/api/v1/stamps/"
+BATCH = "e" * 64
+FUNDS_OK = {"sufficient": True, "wallet_balance_bzz": 100.0, "required_bzz": 0.01, "shortfall_bzz": 0.0}
 FINAL = json.dumps({"batchID": "ab" * 32, "message": "Postage stamp purchased successfully"}).encode()
 
 
@@ -185,3 +190,41 @@ def test_final_result_reported_while_the_request_was_open_survives_its_failure(f
     assert retry.status_code == 201 and retry.content == FINAL
     assert retry.headers["Idempotent-Replayed"] == "true"
     assert fac.settle.await_count == 1
+
+
+# --- extend spends the priced amount ----------------------------------------
+
+
+def _moving_chain_price():
+    """24000 at the first read (the quote), 48000 at every later read."""
+    reads = []
+
+    async def get_chainstate():
+        reads.append(1)
+        return {"currentPrice": "24000" if len(reads) == 1 else "48000",
+                "minimumValidityBlocks": 17280, "block": 100}
+    return get_chainstate
+
+
+def test_paid_extend_tops_up_the_amount_that_was_priced(x402_on):
+    from app.api.endpoints import stamps
+    from app.services.stamp_ownership import stamp_ownership_manager
+    stamp_ownership_manager.register_stamp(batch_id=BATCH, owner=ALICE, mode="paid", source="direct_purchase")
+    f = _facilitator()
+    extend = AsyncMock(return_value=BATCH)
+    priced_amount = swarm_api.calculate_stamp_amount(48, 24000, minimum_validity_blocks=17280)
+    offer = {"scheme": "exact", "network": "base-sepolia", "payTo": PAY_TO, "maxAmountRequired": "1"}
+    auth = authorization(offer, payer=ALICE, nonce="0x" + secrets.token_hex(32))
+    with patch("app.x402.dependency._get_facilitator_client", return_value=f), \
+         patch("app.services.swarm_api.get_all_stamps_processed",
+               new=AsyncMock(return_value=[{"batchID": BATCH, "depth": 20}])), \
+         patch("app.services.swarm_api.get_chainstate", new=_moving_chain_price()), \
+         patch("app.services.swarm_api.check_sufficient_funds", new=AsyncMock(return_value=FUNDS_OK)), \
+         patch("app.services.swarm_api.extend_postage_stamp", new=extend), \
+         patch("app.api.endpoints.stamps.get_batch_expiry", new=AsyncMock(return_value=None)):
+        r = TestClient(_gateway(f, stamps.router, "/api/v1/stamps")).patch(
+            f"/api/v1/stamps/{BATCH}/extend", json={"duration_hours": 48},
+            headers=header_for(1, v1_payload(offer, auth)))
+    assert r.status_code == 200, r.text
+    assert f.settle.await_count == 1
+    assert extend.await_args.kwargs["amount"] == priced_amount
