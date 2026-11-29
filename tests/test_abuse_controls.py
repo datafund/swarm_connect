@@ -37,7 +37,7 @@ def _app(mw, **kw):
 def test_blocked_addresses_are_refused_everywhere(monkeypatch):
     from app.core.config import settings
     monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
-    client = TestClient(_app(AccessListMiddleware, blocked="203.0.113.0/24, 2001:db8:1:2::/64"))
+    client = TestClient(_app(AccessListMiddleware, blocked="203.0.113.0/24, 2001:db8:1:2::/64"), client=("127.0.0.1", 50000))
     assert client.get("/x", headers={"X-Forwarded-For": "203.0.113.9"}).status_code == 403
     assert client.get("/x", headers={"X-Forwarded-For": "2001:db8:1:2::77"}).status_code == 403
     assert client.get("/x", headers={"X-Forwarded-For": "198.51.100.1"}).status_code == 200
@@ -91,7 +91,7 @@ def test_ipv6_rotation_shares_one_spend_budget(monkeypatch, tmp_path):
                    new=AsyncMock(return_value={"sufficient": True, "wallet_balance_bzz": 1.0,
                                                "required_bzz": 0.01, "shortfall_bzz": 0.0})), \
              patch("app.services.swarm_api.purchase_postage_stamp", new=AsyncMock(return_value="b" * 64)):
-            codes.append(TestClient(app).post("/api/v1/stamps/", json={"depth": 17, "duration_hours": 24},
+            codes.append(TestClient(app, client=("127.0.0.1", 50000)).post("/api/v1/stamps/", json={"depth": 17, "duration_hours": 24},
                                               headers={"X-Forwarded-For": ip}).status_code)
     assert codes == [201, 429]
 
@@ -126,7 +126,7 @@ def test_ipv6_rotation_shares_one_for_owner_budget(monkeypatch, tmp_path):
              patch.object(chain, "check_signer_available", new=AsyncMock(return_value=None)), \
              patch.object(chain, "create_batch", new=AsyncMock(side_effect=create)), \
              patch.object(ep, "record_purchase"), patch.object(ep, "stamp_ownership_manager"):
-            codes.append(TestClient(app).post(
+            codes.append(TestClient(app, client=("127.0.0.1", 50000)).post(
                 "/api/v1/stamps/for-owner", json={"owner": "0x" + "1" * 40, "depth": 17, "duration_hours": 24},
                 headers={"X-Forwarded-For": ip}).status_code)
     assert codes == [201, 503]
@@ -153,7 +153,7 @@ def test_binary_chunks_without_content_type_are_not_depth_scanned(monkeypatch):
 def test_ipv4_mapped_addresses_match_ipv4_blocks(monkeypatch):
     from app.core.config import settings
     monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
-    client = TestClient(_app(AccessListMiddleware, blocked="203.0.113.0/24"))
+    client = TestClient(_app(AccessListMiddleware, blocked="203.0.113.0/24"), client=("127.0.0.1", 50000))
     assert client.get("/x", headers={"X-Forwarded-For": "::ffff:203.0.113.9"}).status_code == 403
 
 
@@ -162,7 +162,7 @@ def test_blocklist_is_wired_into_the_app():
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     code = ("from fastapi.testclient import TestClient\n"
             "from app.main import app\n"
-            "c = TestClient(app)\n"
+            "c = TestClient(app, client=('127.0.0.1', 50000))\n"
             "print(c.get('/api/v1/pool/status', headers={'X-Forwarded-For': '203.0.113.9'}).status_code)\n")
     env = {**os.environ, "X402_BLACKLIST_IPS": "203.0.113.0/24", "TRUSTED_PROXY_HOPS": "1",
            "SWARM_BEE_API_URL": "http://localhost:1",

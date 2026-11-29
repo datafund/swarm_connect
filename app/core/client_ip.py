@@ -56,18 +56,40 @@ passed the x402 free-tier limit, which skipped it (the global limit, spend
 budget and pool already treated it as one caller). Now X-Real-IP is not read, every
 X-Forwarded-For entry we rely on must parse as an IP address or the direct peer
 is used, and "unknown" (no peer at all) is limited as one shared caller.
+
+## Only our proxy may forward (#723)
+
+Counting from the right protects against a caller who goes through the proxy.
+It did not protect against one who reaches the gateway directly: the header
+was read from any connection peer, so with `TRUSTED_PROXY_HOPS = 1` a direct
+caller sending a different valid address on every request got a fresh key
+each time. Now the header is read only when the direct peer is in
+`TRUSTED_PROXY_CIDRS` (loopback and the private ranges by default, `*` for any
+peer); from any other peer it is ignored and the peer is the caller. Such a
+request is logged once per peer (up to 256 peers), without the header value,
+so a list that leaves out the real proxy shows up in the logs instead of
+silently putting every caller behind it into one bucket. That the hosted peer
+is in the default list is a hypothesis, not measured on the hosts.
 """
 import ipaddress
 import logging
+from functools import lru_cache
 from typing import Optional
 
 from fastapi import Request
 
-from app.core.config import settings
+from app.core.config import TRUST_ANY_PEER, parse_trusted_proxy_cidrs, settings
 
 logger = logging.getLogger(__name__)
 
 UNKNOWN = "unknown"
+
+# Peers already warned about for sending X-Forwarded-For from outside
+# TRUSTED_PROXY_CIDRS (#723), so each is logged once. Bounded: past the cap one
+# last line says so and nothing more is logged or remembered.
+_UNTRUSTED_PEER_WARN_CAP = 256
+_warned_untrusted_peers: set = set()
+_warned_cap_reached = False
 
 
 def _peer(request: Request) -> str:
@@ -86,6 +108,65 @@ def _peer(request: Request) -> str:
     if request.client and request.client.host:
         return request.client.host
     return UNKNOWN
+
+
+@lru_cache(maxsize=8)
+def _trusted_networks(value: str):
+    """The parsed setting, cached per value (startup already validated it)."""
+    return parse_trusted_proxy_cidrs(value)
+
+
+def _peer_is_trusted(request: Request) -> bool:
+    """Whether the direct peer may tell us who the caller is (#723).
+
+    True for any peer, or none, when TRUSTED_PROXY_CIDRS is `*`. Otherwise the
+    peer must be an IP address inside one of the listed networks; an
+    IPv4-mapped IPv6 peer is checked as its IPv4 address. A peer that is not
+    an address (a test client's "testclient"), one with a zone id, or no peer
+    at all is not trusted.
+    """
+    trusted = _trusted_networks(settings.TRUSTED_PROXY_CIDRS)
+    if trusted == TRUST_ANY_PEER:
+        return True
+    host = request.client.host if request.client else None
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if getattr(addr, "scope_id", None) is not None:
+        return False
+    if addr.version == 6 and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return any(addr.version == net.version and addr in net for net in trusted)
+
+
+def _warn_untrusted_peer(peer: str) -> None:
+    """Log, once per peer, that its X-Forwarded-For was ignored (#723).
+
+    Makes a wrong TRUSTED_PROXY_CIDRS visible: if the real proxy is outside the
+    list, every caller behind it shares the proxy's key. The header value is
+    never logged; the peer is cut to 64 characters and repr-escaped.
+    """
+    global _warned_cap_reached
+    if peer in _warned_untrusted_peers or _warned_cap_reached:
+        return
+    if len(_warned_untrusted_peers) >= _UNTRUSTED_PEER_WARN_CAP:
+        _warned_cap_reached = True
+        logger.warning(
+            "%d peers outside TRUSTED_PROXY_CIDRS sent X-Forwarded-For; further "
+            "peers will not be logged.", _UNTRUSTED_PEER_WARN_CAP,
+        )
+        return
+    _warned_untrusted_peers.add(peer)
+    logger.warning(
+        "Ignoring X-Forwarded-For from peer %r, which is outside "
+        "TRUSTED_PROXY_CIDRS; the peer is used as the caller. If this peer is "
+        "your reverse proxy, add its network to TRUSTED_PROXY_CIDRS, or every "
+        "caller behind it shares one limit.",
+        peer[:64],
+    )
 
 
 def _valid_ip(value: str) -> Optional[str]:
@@ -124,7 +205,9 @@ def get_client_ip(request: Request) -> str:
 
     Reads `TRUSTED_PROXY_HOPS`: the number of proxies between the internet and
     the application. 0 means the application is directly exposed, in which case
-    forwarding headers are ignored entirely rather than half-trusted.
+    forwarding headers are ignored entirely rather than half-trusted. Above 0,
+    the header is still ignored unless the direct peer is in
+    `TRUSTED_PROXY_CIDRS` (#723).
 
     Only X-Forwarded-For is read. X-Real-IP is not (#697): the hosted proxy does
     not set it, and when X-Forwarded-For was absent it handed the caller a key
@@ -135,6 +218,14 @@ def get_client_ip(request: Request) -> str:
     # Directly exposed: the headers carry no authority at all, so reading them
     # would be strictly worse than using the connection we actually have.
     if hops <= 0:
+        return _peer(request)
+
+    # Only a listed peer (our proxy) may speak for the caller. Anyone else
+    # could otherwise reach the gateway directly and send a different valid
+    # address on every request, a fresh key each time (#723).
+    if not _peer_is_trusted(request):
+        if _forwarded_for(request.headers).strip():
+            _warn_untrusted_peer(_peer(request))
         return _peer(request)
 
     parts = [p.strip() for p in _forwarded_for(request.headers).split(",") if p.strip()]

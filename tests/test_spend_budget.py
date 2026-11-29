@@ -361,7 +361,8 @@ class TestPaidCallersBypass:
             def __init__(self):
                 self.state = SimpleNamespace(x402_mode="paid")
                 self.headers = {"X-Forwarded-For": "1.2.3.4"}
-                self.client = None
+                # A peer in TRUSTED_PROXY_CIDRS, so 1.2.3.4 is the caller (#723).
+                self.client = SimpleNamespace(host="127.0.0.1")
 
         with pytest.raises(HTTPException) as e:
             stamps_ep._enforce_spend_limits(_Req(), 0.5, "stamp purchase")

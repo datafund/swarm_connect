@@ -143,7 +143,7 @@ def test_app_counts_root_and_health_and_groups_ipv6_by_64(monkeypatch):
     import app.middleware.top_callers as mw
     monkeypatch.setattr(mw, "top_caller_tracker", tracker)
 
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))   # a peer in TRUSTED_PROXY_CIDRS, as Caddy is (#723)
     with patch("app.services.health_snapshot.get_snapshot", return_value=None):
         for _ in range(4):
             _get(client, "/", IPV6_A)
