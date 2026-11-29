@@ -28,7 +28,7 @@ from app.x402.facilitator_client import FacilitatorClient
 from app.x402.encoding import safe_base64_decode, safe_base64_encode
 
 from app.core.config import settings
-from app.core.log_text import one_line
+from app.core.log_text import audit_text, one_line
 from app.core.support import report_advice
 from app.x402.ratelimit import get_rate_limit_headers
 from app.x402.networks import to_caip2, to_v1
@@ -596,6 +596,9 @@ class X402Middleware(BaseHTTPMiddleware):
             # The log line's form of `failure` (#649): the facilitator's own
             # text escaped and cut on its own, so the cut never eats it all.
             logged_failure = None
+            # The audit record's form of `failure` (#741): facilitator text
+            # escaped and cut at 2000; `failure` stays raw for the answer.
+            audited_failure = None
             auth_key = getattr(request.state, "x402_auth_key", None)
             # The Bee call gate must never answer for this request with
             # "nothing was charged" from here on (#588).
@@ -649,6 +652,8 @@ class X402Middleware(BaseHTTPMiddleware):
                     outcome_unknown.release(auth_key)    # an unknown outcome now
                     logged_failure = (f"facilitator reported {one_line(failure, quote=True)} "
                                       f"(the transaction may have been sent)")
+                    audited_failure = (f"facilitator reported {audit_text(failure)} "
+                                       f"(the transaction may have been sent)")
                     failure = f"facilitator reported {failure} (the transaction may have been sent)"
                     unknown_outcome = True
             except Exception as e:
@@ -671,7 +676,8 @@ class X402Middleware(BaseHTTPMiddleware):
                 # Escaped and cut to one line (#649), as settle_payment logs it:
                 # since #660 an unknown outcome can carry a facilitator's
                 # multi-line text, and a definite refusal can come with CR/LF
-                # around its code. The audit record keeps it as is (#660).
+                # around its code. The audit record has it escaped and cut at
+                # 2000 characters (#741).
                 logger.error(f"x402: settlement failed after delivery on {request.url.path}: "
                              f"{logged_failure or one_line(failure, quote=True)}")
                 if unknown_outcome:
@@ -681,7 +687,8 @@ class X402Middleware(BaseHTTPMiddleware):
                     # and the work has already run. The result stays withheld,
                     # the idempotency entry stays "settling" and the
                     # authorization stays reserved: its nonce may be spent.
-                    log_payment_failed(client_ip=client_ip, reason=failure, stage="settle",
+                    log_payment_failed(client_ip=client_ip, reason=audited_failure or audit_text(failure),
+                                       stage="settle",
                                        wallet_address=payer, nonce=request_nonce(request),
                                        x402_version=paid_version(request))
                     x402_settlements_total.labels(result="error", version=paid_version_label(request)).inc()
@@ -692,7 +699,8 @@ class X402Middleware(BaseHTTPMiddleware):
                 else:
                     settlement_refused(request)
                     log_payment_settled(client_ip=client_ip, payer=payer, transaction_hash=None,
-                                        network=to_v1(settings.X402_NETWORK), success=False, error_reason=failure,
+                                        network=to_v1(settings.X402_NETWORK), success=False,
+                                        error_reason=audit_text(failure),
                                         nonce=request_nonce(request), x402_version=paid_version(request))
                     remembered = prior is not None
                     x402_settlements_total.labels(

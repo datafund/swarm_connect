@@ -103,8 +103,11 @@ def _new_audit(before_lines):
 
 def _unknown_audit(reason):
     """The audit reason the #660 path writes; the runbook's refund procedure
-    matches on it (docs/mainnet-runbook.md)."""
-    return f"facilitator reported {reason} (the transaction may have been sent)"
+    matches on it (docs/mainnet-runbook.md). Since #741 the facilitator's
+    reason in it is escaped on one line and cut at 2000 characters
+    (log_text.audit_text); machine codes are unchanged."""
+    from app.core.log_text import audit_text
+    return f"facilitator reported {audit_text(reason)} (the transaction may have been sent)"
 
 
 def _assert_unknown_audited(events, reason, nonce, version):

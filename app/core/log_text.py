@@ -7,13 +7,16 @@ errorReason and payer, and the text of a ValidationError raised on its answer
 log line that looks like the gateway's own, bidi controls reorder what an
 operator reads, and a 20,000-character value fills the log.
 
-one_line() makes such a value one short line of printable ASCII. It is for
-log lines only: the x402 audit records keep facilitator text in full (#660),
-and json.dumps there already escapes control and non-ASCII characters.
+one_line() makes such a value one short line of printable ASCII. Log lines
+cut it at LOG_TEXT_LIMIT. The x402 audit records use audit_text(), the same
+escaping with a longer cut (#741), so a reconciliation still has a long
+facilitator error while one record cannot grow without bound.
 """
 
 # The longest escaped value written to a log line, before the cut marker.
 LOG_TEXT_LIMIT = 200
+# The same for facilitator text in an x402 audit record (#741).
+AUDIT_TEXT_LIMIT = 2000
 
 _SHORT_ESCAPES = {"\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
@@ -75,3 +78,12 @@ def one_line(value, limit: int = LOG_TEXT_LIMIT, quote: bool = False) -> str:
         used += len(piece)
     result = "".join(out)
     return f"'{result}'" if quote else result
+
+
+def audit_text(value) -> str:
+    """Facilitator text as an x402 audit record stores it (#741):
+    one_line(value, limit=AUDIT_TEXT_LIMIT), unquoted. A machine code such as
+    insufficient_funds is unchanged; CR/LF and other control or non-ASCII
+    characters are escaped, and a value longer than 2000 characters once
+    escaped is cut with " ...[N more characters]"."""
+    return one_line(value, limit=AUDIT_TEXT_LIMIT)

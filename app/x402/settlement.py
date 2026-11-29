@@ -39,7 +39,7 @@ from app.core.io_lane import IOLane
 from app.core.atomic_io import StateLoadError, atomic_write_json, load_json_state, unreadable_state
 from app.core.config import settings
 from app.core.client_ip import get_client_ip
-from app.core.log_text import one_line
+from app.core.log_text import audit_text, one_line
 from app.x402.audit import log_payment_failed, log_payment_settled
 from app.x402.networks import to_v1
 from app.x402.payment_headers import paid_version, paid_version_label
@@ -1024,8 +1024,9 @@ def outcome_unknown_refusal(auth_key: Tuple[str, str], reason: Optional[str] = N
     try:
         log_payment_failed(
             client_ip=get_client_ip(request) if request is not None else None,
+            # The facilitator's reason escaped and cut (#741).
             reason=f"409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN at {where}"
-                   + (f" ({reason})" if reason else ""),
+                   + (f" ({audit_text(reason)})" if reason else ""),
             stage="outcome_unknown_retry", wallet_address=auth_key[0], nonce=auth_key[1],
             x402_version=paid_version(request))
     except Exception as e:
@@ -1197,10 +1198,10 @@ async def settle_payment(request: Request) -> None:
         result = checked_settlement(await _facilitator().settle(
             payment=payment, payment_requirements=facilitator_requirements(request)))
     except Exception as e:
-        # Escaped and cut on the log line (#649); the audit record keeps it (#660).
+        # Escaped and cut on the log line (#649) and in the audit record (#741).
         logger.error(f"x402: settlement error before delivery: {one_line(f'{type(e).__name__}: {e}')}",
                      exc_info=True)
-        raise unknown_outcome(f"{type(e).__name__}: {e}")
+        raise unknown_outcome(audit_text(f"{type(e).__name__}: {e}"))
     except BaseException as e:
         # Interrupted while waiting (CancelledError: a shutdown or a client
         # disconnect). Just as unknown: recorded, then re-raised (#553).
@@ -1221,7 +1222,7 @@ async def settle_payment(request: Request) -> None:
         tx = valid_transaction(getattr(result, "transaction", None))
         logger.error(f"x402: settlement before delivery answered {one_line(reason, quote=True)} (tx={tx}); the "
                      f"transaction may have been sent, outcome unknown")
-        raise unknown_outcome(f"facilitator reported {reason} (the transaction may have been sent)")
+        raise unknown_outcome(f"facilitator reported {audit_text(reason)} (the transaction may have been sent)")
 
     if not getattr(result, "success", False):
         settlement_refused(request)
@@ -1232,7 +1233,8 @@ async def settle_payment(request: Request) -> None:
             logger.warning(f"x402: settlement refused ({one_line(reason, quote=True)}) for an authorization whose "
                            f"earlier settlement outcome is unknown")
             log_payment_settled(client_ip=client_ip, payer=payer, transaction_hash=None,
-                                network=to_v1(settings.X402_NETWORK), success=False, error_reason=reason,
+                                network=to_v1(settings.X402_NETWORK), success=False,
+                                error_reason=audit_text(reason),
                                 nonce=request_nonce(request), x402_version=paid_version(request))
             x402_settlements_total.labels(result="refused_after_unknown", version=paid_version_label(request)).inc()
             outcome_unknown.release(auth_key)    # nothing to resolve: the entry stays
@@ -1241,7 +1243,8 @@ async def settle_payment(request: Request) -> None:
         # is stripped before it is matched (settle_refusal_is_definite). #649.
         logger.warning(f"x402: settlement refused before delivery: {one_line(reason, quote=True)}")
         log_payment_settled(client_ip=client_ip, payer=payer, transaction_hash=None,
-                            network=to_v1(settings.X402_NETWORK), success=False, error_reason=reason,
+                            network=to_v1(settings.X402_NETWORK), success=False,
+                            error_reason=audit_text(reason),
                             nonce=request_nonce(request), x402_version=paid_version(request))
         x402_settlements_total.labels(result="refused", version=paid_version_label(request)).inc()
         # Last: a cancellation while the removal is written loses no record.

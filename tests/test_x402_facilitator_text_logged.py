@@ -12,13 +12,17 @@ app.core.log_text.one_line: printable ASCII, at most 200 characters, with
 harness of tests/test_x402_v2_accept.py (its routers mount
 Depends(require_x402_payment) themselves), on both settle paths.
 
-The audit records are deliberately not changed (#660 keeps facilitator text
-in full there, and json.dumps escapes it in the file).
+The audit records get the same escaping with a longer cut (#741): the
+facilitator text in error_reason and in the reason of payment_failed and
+outcome-unknown records is one_line(value, limit=2000), unquoted. Machine
+codes are unchanged, and the nonce, payer and transaction keep their own
+fields, never cut.
 """
 import logging
 
 import pytest
 
+from app.core.log_text import one_line
 from tests.test_x402_v2_accept import FALLBACK, _offer, gw  # noqa: F401 (gw is a fixture)
 from tests.x402_v2_builders import PAYER, nonce_hex, pay
 
@@ -187,13 +191,111 @@ def test_fallback_unparseable_settle_answer_is_logged_on_one_line(gw, logs, vers
     assert any("ValidationError" in m for m in hits), hits
 
 
-# --- the audit record keeps the text in full (#660, unchanged) -----------------
+# --- the audit records: escaped, cut at 2000 (#741) ----------------------------
 
-def test_audit_record_keeps_the_settle_reason_in_full(gw, version=1):
+AUDIT_LIMIT = 2000
+# The shape measured on staging (#576): 188 characters over five lines.
+RAW = ('Missing or invalid parameters.\nDouble check you have provided the correct parameters.\n\n'
+       'URL: https://sepolia.base.org\n'
+       'Request body: {"method":"eth_sendRawTransaction","params":["0x02f8b1"]}')
+
+
+def _new_audit_events(start):
     from app.x402.audit import read_audit_log
+    everything = read_audit_log(max_entries=100000)          # most recent first
+    return everything[:len(everything) - start]
+
+
+def _audit_count():
+    from app.x402.audit import read_audit_log
+    return len(read_audit_log(max_entries=100000))
+
+
+def _assert_audit_safe(events):
+    for e in events:
+        for v in e.get("data", {}).values():
+            if isinstance(v, str):
+                assert "\r" not in v and "\n" not in v, v[:200]
+                assert not any(c in v for c in BIDI), v[:200]
+                assert len(v) <= AUDIT_LIMIT + 200, len(v)
+
+
+def test_definite_settle_reason_is_audited_escaped_and_whole(gw):
     client, fac = gw("1,2")
     offer = _offer(client)
-    fac.settle = _settle_refusal(version, DEFINITE)
-    assert _send(client, MAIN, pay(version, offer)).status_code == 402
-    reasons = [e.get("data", {}).get("error_reason") for e in read_audit_log(max_entries=1000)]
-    assert DEFINITE in reasons
+    start = _audit_count()
+    fac.settle = _settle_refusal(1, DEFINITE)
+    assert _send(client, MAIN, pay(1, offer)).status_code == 402
+    events = _new_audit_events(start)
+    _assert_audit_safe(events)
+    reasons = [e["data"].get("error_reason") for e in events if e["event_type"] == "payment_settled"]
+    assert reasons == ["insufficient_funds\\r\\n" + " " * 230]
+
+
+@pytest.mark.parametrize("route", [MAIN, FALLBACK], ids=["main", "fallback"])
+@pytest.mark.parametrize("version", VERSIONS)
+def test_twenty_thousand_character_reason_is_audited_cut_at_2000(gw, route, version):
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    start = _audit_count()
+    fac.settle = _settle_refusal(version, EVIL)
+    r = _send(client, route, pay(version, offer))
+    assert r.status_code == 502, r.text
+    events = _new_audit_events(start)
+    _assert_audit_safe(events)
+    failed = [e for e in events if e["event_type"] == "payment_failed"]
+    assert len(failed) == 1, events
+    reason = failed[0]["data"]["reason"]
+    cut = one_line(EVIL, limit=AUDIT_LIMIT)
+    assert cut.endswith(" more characters]") and len(cut.split(" ...[")[0]) <= AUDIT_LIMIT
+    assert reason == f"facilitator reported {cut} (the transaction may have been sent)"
+    assert reason.startswith("facilitator reported bad\\r\\nINFO:app.x402.dependency:")
+    # The nonce and payer keep their own fields, whole.
+    nonce = failed[0]["data"]["nonce"]
+    assert nonce.startswith("0x") and len(nonce) == 66
+    assert failed[0]["wallet_address"] == PAYER.lower()
+
+
+@pytest.mark.parametrize("route", [MAIN, FALLBACK], ids=["main", "fallback"])
+def test_real_shaped_multiline_reason_is_audited_whole_on_one_line(gw, route):
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    start = _audit_count()
+    fac.settle = _settle_refusal(1, RAW)
+    assert _send(client, route, pay(1, offer)).status_code == 502
+    events = _new_audit_events(start)
+    _assert_audit_safe(events)
+    reason = [e for e in events if e["event_type"] == "payment_failed"][0]["data"]["reason"]
+    assert reason == ("facilitator reported " + RAW.replace("\n", "\\n")
+                      + " (the transaction may have been sent)")
+    assert "more characters" not in reason
+
+
+def test_outcome_unknown_retry_reason_is_audited_escaped(gw):
+    """The 409 for a retry refused at verify records the facilitator's
+    reason in its audit reason, escaped and cut the same way."""
+    from app.x402.settlement import BEFORE_WORK, outcome_unknown
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    nonce = nonce_hex("74")
+    outcome_unknown.add((PAYER.lower(), nonce), BEFORE_WORK)
+    fac.verify = {"isValid": False, "invalidReason": EVIL, "payer": PAYER}
+    start = _audit_count()
+    r = _send(client, MAIN, pay(1, offer, nonce=nonce))
+    assert r.status_code == 409, r.text
+    events = _new_audit_events(start)
+    _assert_audit_safe(events)
+    reasons = [e["data"]["reason"] for e in events if e["data"].get("stage") == "outcome_unknown_retry"]
+    assert reasons == [f"409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN at verify "
+                       f"({one_line(EVIL, limit=AUDIT_LIMIT)})"]
+
+
+def test_machine_code_reasons_are_audited_byte_identical(gw):
+    client, fac = gw("1,2")
+    offer = _offer(client)
+    start = _audit_count()
+    fac.settle = _settle_refusal(1, "insufficient_funds")
+    assert _send(client, MAIN, pay(1, offer)).status_code == 402
+    reasons = [e["data"].get("error_reason") for e in _new_audit_events(start)
+               if e["event_type"] == "payment_settled"]
+    assert reasons == ["insufficient_funds"]

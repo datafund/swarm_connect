@@ -60,7 +60,11 @@ def _logged_in_full_on_one_line(caplog):
 
 
 def _audited_in_full():
-    return any(isinstance(v, str) and RAW in v
+    """The whole text in an audit record, escaped on one line (#741: audit
+    text is one_line(value, limit=2000), so CR/LF are \\r and \\n there;
+    RAW, 188 characters, fits whole)."""
+    escaped = RAW.replace("\n", "\\n")
+    return any(isinstance(v, str) and escaped in v and "\n" not in v
                for e in read_audit_log(max_entries=1000) for v in e.get("data", {}).values())
 
 
