@@ -24,6 +24,7 @@ from app.x402.facilitator_client import FacilitatorClient
 from app.core.config import settings
 from app.x402.networks import to_v1
 from app.core.client_ip import client_key
+from app.core.log_text import one_line
 from app.services.http_client import exc_text
 from app.services.metrics import x402_payments_total
 from app.services.bandwidth_credit import invalid_topup_mb_detail, valid_topup_mb
@@ -890,9 +891,13 @@ async def require_x402_payment(request: Request) -> None:
             payment=payment_payload,
             payment_requirements=facilitator_requirements
         )
-        logger.debug(f"x402: Verify response: is_valid={verify_response.is_valid}, payer={getattr(verify_response, 'payer', 'unknown')}")
+        # The facilitator's text is logged escaped and cut, on one line (#649).
+        logger.debug(f"x402: Verify response: is_valid={verify_response.is_valid}, "
+                     f"payer={one_line(getattr(verify_response, 'payer', 'unknown'), quote=True)}")
     except Exception as e:
-        logger.error(f"x402: Facilitator verification failed: {type(e).__name__}: {e}", exc_info=True)
+        # A ValidationError quotes the facilitator's answer (#649).
+        logger.error(f"x402: Facilitator verification failed: {one_line(f'{type(e).__name__}: {e}')}",
+                     exc_info=True)
         raise HTTPException(
             status_code=502,
             detail={
@@ -903,7 +908,7 @@ async def require_x402_payment(request: Request) -> None:
 
     if not verify_response.is_valid:
         invalid_reason = getattr(verify_response, 'invalid_reason', None) or 'Unknown reason'
-        logger.warning(f"x402: Payment verification failed: {invalid_reason}")
+        logger.warning(f"x402: Payment verification failed: {one_line(invalid_reason, quote=True)}")
         # A facilitator may reject a spent nonce at verify. If this
         # authorization's earlier settlement got no answer, that is likely
         # why: no 402 and no `accepts`, or the client pays again (#553).
@@ -941,7 +946,8 @@ async def require_x402_payment(request: Request) -> None:
     # bought or taken from the pool, and the caller would get a 500 unsettled.
     payer = getattr(verify_response, 'payer', None)
     if normalize_address(payer) is None:
-        logger.warning(f"x402: facilitator reported a payer that is not an address: {payer!r}")
+        logger.warning(f"x402: facilitator reported a payer that is not an address: "
+                       f"{one_line(payer, quote=True)}")
         response_body = {
             "x402Version": X402_VERSION,
             "error": "Payment verification failed: payer is not a valid address",
@@ -986,15 +992,19 @@ async def require_x402_payment(request: Request) -> None:
     # this was checked only on a request with an Idempotency-Key; without one,
     # a verify answer naming another wallet was settled and served. Now every
     # paid request, in both x402 versions and on both settle paths, is refused
-    # here with the 402 the keyed path always gave (pinned by the v1 goldens).
+    # here with 502 PAYMENT_FACILITATOR_PAYER_MISMATCH and no offer (#740):
+    # the facilitator's answer contradicts the signed authorization, which is
+    # an upstream fault, and a 402 with accepts would invite an x402 client to
+    # sign and pay again against the same facilitator.
     # After the 409s above, so a retry that may have been charged is still
     # told to check its nonce; before the reservation, the Idempotency-Key
     # lookup and the #646 window check, so nothing is left to release.
     # normalize_address: letter case and a missing 0x are not a difference.
     # `payer` is an address here (checked above).
     if normalize_address(payer) != auth_key[0]:
-        logger.warning(f"x402: facilitator reported payer {payer!r}, but the authorization is "
-                       f"signed by {auth_key[0]!r}; refused before settlement")
+        logger.warning(f"x402: facilitator reported payer {one_line(payer, quote=True)}, but the "
+                       f"authorization is signed by {one_line(auth_key[0], quote=True)}; "
+                       f"refused before settlement")
         if unknown_kind is not None:
             # A retry of an authorization whose settlement before its work got
             # no answer (BEFORE_WORK; AFTER_WORK is refused above): it may
@@ -1003,11 +1013,15 @@ async def require_x402_payment(request: Request) -> None:
             raise outcome_unknown_refusal(auth_key, "payer_mismatch",
                                           where="verify", request=request)
         raise HTTPException(
-            status_code=402,
+            status_code=502,
             detail={
-                "x402Version": X402_VERSION,
-                "error": "Payment verification failed: payer does not match the authorization.",
-                "accepts": [payment_requirements.model_dump(by_alias=True)],
+                "code": "PAYMENT_FACILITATOR_PAYER_MISMATCH",
+                "message": ("The payment facilitator verified this payment for a different wallet "
+                            "than the one that signed it, so the gateway did not accept it. Nothing "
+                            "was settled or charged by this request. Your payment is not at fault: "
+                            "do not sign a new payment because of this answer. Retry later; if it "
+                            "repeats, report it to the gateway's support contact (support_contact "
+                            "on GET /)."),
             },
         )
 
