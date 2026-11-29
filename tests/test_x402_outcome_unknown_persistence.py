@@ -194,7 +194,7 @@ def test_every_outcome_unknown_409_is_audited_with_the_nonce(env):
     # refused at verify
     st.outcome_unknown.reset(); st.replay_guard.reset()
     fac = _facilitator(RuntimeError("down"))
-    good = VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+    good = VerifyResponse(isValid=True, payer="0x1234567890abcdef1234567890abcdef12345678")
     fac.verify = AsyncMock(side_effect=[good, VerifyResponse(isValid=False, invalidReason="nonce_used", payer=None)])
     assert _run(fac, header=header).status_code == 502
     assert _run(fac, header=header).status_code == 409
@@ -961,7 +961,7 @@ def test_a_refusal_at_verify_counts_as_refused_after_unknown(env, state):
     from app.services.metrics import x402_settlements_total
     before = x402_settlements_total.labels(result="refused_after_unknown", version="1")._value.get()
     fac = _facilitator(RuntimeError("down"))
-    good = VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+    good = VerifyResponse(isValid=True, payer="0x1234567890abcdef1234567890abcdef12345678")
     fac.verify = AsyncMock(side_effect=[good, VerifyResponse(isValid=False, invalidReason="nonce_used", payer=None)])
     header = create_valid_payment_header()
     assert _run(fac, header=header).status_code == 502

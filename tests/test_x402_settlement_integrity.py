@@ -19,7 +19,7 @@ from app.x402.dependency import require_x402_payment
 from app.x402.middleware import X402Middleware
 from app.x402.ratelimit import reset_rate_limiter
 from app.x402.settlement import settle_payment
-from tests.test_x402_integration import OK_BALANCE, _configure, create_valid_payment_header
+from tests.test_x402_integration import OK_BALANCE, _configure, create_valid_payment_header, verify_as_signer
 
 TX = "0x" + "cd" * 32
 DELIVERED = []
@@ -74,7 +74,7 @@ def _app(facilitator):
 
 def _facilitator(*settles):
     f = MagicMock()
-    f.verify = AsyncMock(return_value=VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"))
+    f.verify = verify_as_signer()
     f.settle = AsyncMock(side_effect=list(settles))
     return f
 
@@ -252,7 +252,7 @@ def test_unavailable_then_refused_retry_is_not_a_402(env):
 def test_unavailable_then_verify_rejects_the_retry_is_not_a_402(env):
     """A facilitator may reject a spent nonce at verify rather than at settle."""
     fac = _facilitator(RuntimeError("facilitator down"))
-    good = VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+    good = VerifyResponse(isValid=True, payer="0x1234567890abcdef1234567890abcdef12345678")
     fac.verify = AsyncMock(side_effect=[good, VerifyResponse(isValid=False, invalidReason="nonce_used", payer=None)])
     header = create_valid_payment_header()
     assert _run(fac, header=header).status_code == 502
@@ -290,7 +290,7 @@ def test_outcome_unknown_409_carries_the_headers_from_every_layer(env):
     header = create_valid_payment_header()
     # dependency, verify rejects
     fac = _facilitator(RuntimeError("down"))
-    good = VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+    good = VerifyResponse(isValid=True, payer="0x1234567890abcdef1234567890abcdef12345678")
     fac.verify = AsyncMock(side_effect=[good, VerifyResponse(isValid=False, invalidReason="x", payer=None)])
     assert _run(fac, header=header).status_code == 502
     _assert_unknown_headers(_run(fac, header=header))

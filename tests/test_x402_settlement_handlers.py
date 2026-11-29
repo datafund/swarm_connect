@@ -16,14 +16,14 @@ from app.core.config import settings
 from app.x402.dependency import require_x402_payment, settle_payment_if_offered
 from app.x402.middleware import X402Middleware
 from app.x402.ratelimit import reset_rate_limiter
-from tests.test_x402_integration import OK_BALANCE, create_valid_payment_header
+from tests.test_x402_integration import OK_BALANCE, create_valid_payment_header, verify_as_signer
 
 BATCH = "d" * 64
 
 
 def _fac(settle):
     f = MagicMock()
-    f.verify = AsyncMock(return_value=VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"))
+    f.verify = verify_as_signer()
     f.settle = AsyncMock(return_value=settle)
     return f
 
@@ -71,7 +71,8 @@ def test_stamp_purchase_buys_nothing_when_settlement_fails(x402_on):
 def test_upload_uploads_nothing_when_settlement_fails(x402_on, monkeypatch):
     from app.api.endpoints import data
     from app.services.stamp_ownership import stamp_ownership_manager
-    monkeypatch.setitem(stamp_ownership_manager._registry, BATCH, {"owner": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "mode": "paid"})
+    # Owned by the payment's signer, the payer the facilitator reports (#647).
+    monkeypatch.setitem(stamp_ownership_manager._registry, BATCH, {"owner": "0x1234567890abcdef1234567890abcdef12345678", "mode": "paid"})
     fac = _fac(REFUSED)
     upload = AsyncMock(return_value="e" * 64)
     validate = AsyncMock(return_value={})
