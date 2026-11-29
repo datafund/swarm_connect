@@ -107,6 +107,18 @@ def create_valid_payment_header(
     return safe_base64_encode(json.dumps(payload).encode("utf-8"))
 
 
+def verify_as_signer():
+    """A facilitator verify mock that answers valid for the payment's own signer.
+
+    A real facilitator reports the authorization's `from` as the payer, and
+    since #647 the gateway refuses a verify answer naming anyone else. Mocks
+    that answered with a fixed payer for a header signed by another wallet
+    relied on that not being checked."""
+    async def verify(payment, payment_requirements=None):
+        return VerifyResponse(isValid=True, payer=payment.payload.authorization.from_)
+    return AsyncMock(side_effect=verify)
+
+
 # --- Endpoint handlers ---
 async def create_stamp():
     return {"stamp_id": "test-stamp-123", "status": "created"}

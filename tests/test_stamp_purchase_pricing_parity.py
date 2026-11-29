@@ -75,7 +75,7 @@ def test_the_handler_buys_exactly_the_priced_batch(monkeypatch):
     from fastapi import Depends, FastAPI
     from app.api.endpoints import stamps
     from app.x402.dependency import require_x402_payment
-    from tests.test_x402_integration import create_valid_payment_header
+    from tests.test_x402_integration import create_valid_payment_header, verify_as_signer
     from app.x402.models_v1 import VerifyResponse
 
     monkeypatch.setattr(settings, "X402_ENABLED", True)
@@ -89,7 +89,7 @@ def test_the_handler_buys_exactly_the_priced_batch(monkeypatch):
         bought.update(amount=amount, depth=depth)
         return "b" * 64
 
-    fac = SimpleNamespace(verify=AsyncMock(return_value=VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")),
+    fac = SimpleNamespace(verify=verify_as_signer(),
                           settle=AsyncMock())
     moved = {"currentPrice": "48000", "minimumValidityBlocks": 17280}   # price doubled after the quote
     with patch("app.x402.dependency._get_facilitator_client", return_value=fac), \
