@@ -4,6 +4,7 @@
   and never lets a request whose claim has lapsed settle.
 - A final result reported while its request was still open is kept.
 - A stamp extension spends the amount that was priced.
+- The offer in micro-units is the exact price, not one below it.
 """
 import asyncio
 import base64
@@ -19,6 +20,7 @@ from fastapi.testclient import TestClient
 import app.x402.idempotency as idem
 from app.core.config import settings
 from app.services import swarm_api
+from app.x402 import pricing
 from app.x402.dependency import require_x402_payment
 from app.x402.idempotency import IdempotencyStore, entry_id, idempotency_store
 from app.x402.middleware import X402Middleware
@@ -228,3 +230,18 @@ def test_paid_extend_tops_up_the_amount_that_was_priced(x402_on):
     assert r.status_code == 200, r.text
     assert f.settle.await_count == 1
     assert extend.await_args.kwargs["amount"] == priced_amount
+
+
+# --- micro-unit conversion ---------------------------------------------------
+
+
+def test_offer_in_micro_units_is_the_exact_price(x402_on, monkeypatch):
+    from app.api.endpoints import chunks
+    monkeypatch.setattr(settings, "CHUNK_UPLOAD_ENABLED", True)
+    price_usd = pricing.calculate_bandwidth_price_usd(107 * 1_000_000)["price_usd"]
+    assert price_usd == 0.01605
+    f = _facilitator()
+    with patch("app.x402.dependency._get_facilitator_client", return_value=f):
+        r = TestClient(_gateway(f, chunks.router, "/api/v1/chunks")).post("/api/v1/chunks/credit?mb=107")
+    assert r.status_code == 402
+    assert r.json()["detail"]["accepts"][0]["maxAmountRequired"] == "16050"

@@ -164,8 +164,9 @@ def create_payment_requirements(
         pay_to = "0x0000000000000000000000000000000000000000"
 
     # USDC has 6 decimals, so $1.00 = 1,000,000 smallest units
-    # Convert USD to USDC smallest units (string format for x402)
-    amount_usdc = int(price_usd * 1_000_000)
+    # Convert USD to USDC smallest units (string format for x402). Rounded, not
+    # truncated: 0.01605 * 1e6 is 16049.999... in floating point.
+    amount_usdc = round(price_usd * 1_000_000)
 
     # USDC address and EIP-712 domain for the configured network. No fallback:
     # an unknown network used to get the Base Sepolia asset silently (#370);
