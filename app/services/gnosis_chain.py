@@ -27,7 +27,6 @@ from typing import Any, Dict, Optional
 from eth_abi import encode as abi_encode
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
-from web3.exceptions import TimeExhausted
 
 from app.core.config import settings
 
@@ -255,7 +254,9 @@ class GnosisChainClient:
         txh = w3.eth.send_raw_transaction(raw)
         try:
             receipt = w3.eth.wait_for_transaction_receipt(txh, timeout=timeout)
-        except TimeExhausted as e:
+        except Exception as e:
+            # Sent, so it may still mine: a timeout or an RPC error while
+            # polling is not a failure (TimeExhausted is one such error).
             raise _NotConfirmed(_hex(txh)) from e
         if receipt.status != 1:
             raise GnosisChainError(f"transaction reverted: {receipt.transactionHash.hex()}")
