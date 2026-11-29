@@ -41,6 +41,7 @@ from app.services.swarm_api import (
     REDUNDANCY_LEVELS
 )
 from app.core.config import settings
+from app.core.json_depth import json_depth_within
 from app.core.io_lane import IOLane
 from app.services.http_client import exc_text
 from app.services.stamp_ownership import stamp_ownership_manager
@@ -107,6 +108,13 @@ def _build_server_timing_header(timing_dict: dict) -> str:
 
 
 SNIFF_FULL_PARSE_BYTES = 1024 * 1024
+# Deepest nesting the sniff still parses as JSON (#707). json.loads recurses
+# once per level; CPython 3.12's C parser raised RecursionError at about 9994
+# to 9998 levels, depending on how deep the call stack already is; the same on
+# Linux and macOS (measured in the app process). The download answered 500.
+# Deeper content is served as not JSON. 1000 leaves a wide margin and matches
+# the upper bound of NOTARY_MAX_JSON_DEPTH.
+SNIFF_MAX_JSON_DEPTH = 1000
 
 
 def _is_utf8_prefix(data: bytes, size: int = 64 * 1024) -> bool:
@@ -153,13 +161,16 @@ def _detect_content_type_and_filename(data_bytes: bytes, reference: str) -> tupl
     # Try to detect if it's JSON. A full parse only for small bodies: parsing a
     # large JSON document of many small values costs many times its size in
     # memory and blocks the event loop; beyond that, the leading bracket decides.
+    # Content nested deeper than SNIFF_MAX_JSON_DEPTH is not parsed: it counts
+    # as not JSON, as does a RecursionError should one still occur (#707).
     if len(data_bytes) <= SNIFF_FULL_PARSE_BYTES:
         try:
-            json.loads(data_bytes.decode('utf-8'))
-            # It's valid JSON - use JSON content type and provenance filename
-            short_ref = reference[:8]  # First 8 chars of reference for filename
-            return "application/json", f"provenance-{short_ref}.json"
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            if json_depth_within(data_bytes, SNIFF_MAX_JSON_DEPTH):
+                json.loads(data_bytes.decode('utf-8'))
+                # It's valid JSON - use JSON content type and provenance filename
+                short_ref = reference[:8]  # First 8 chars of reference for filename
+                return "application/json", f"provenance-{short_ref}.json"
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             pass
     elif data_bytes[:1024].lstrip()[:1] in (b"{", b"[") and _is_utf8_prefix(data_bytes):
         return "application/json", f"provenance-{reference[:8]}.json"

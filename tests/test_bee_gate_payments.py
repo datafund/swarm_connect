@@ -27,7 +27,7 @@ from app.x402.middleware import X402Middleware
 from app.x402.settlement import OUTCOME_UNKNOWN_HEADERS, settle_payment
 from tests.test_paid_purchase_lost_response import BODY, BATCH, pay
 from tests.test_paid_purchase_lost_response import env as purchase_env  # noqa: F401  (fixture)
-from tests.test_x402_integration import create_valid_payment_header
+from tests.test_x402_integration import create_valid_payment_header, verify_as_signer
 from tests.test_x402_settlement_integrity import env  # noqa: F401  (fixture)
 
 CHAIN = {"currentPrice": "24000", "minimumValidityBlocks": 17280, "block": 180000}
@@ -159,7 +159,7 @@ def _x402_app(fac):
 
 def _fac(*settles):
     f = MagicMock()
-    f.verify = AsyncMock(return_value=VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"))
+    f.verify = verify_as_signer()
     f.settle = AsyncMock(side_effect=list(settles))
     return f
 

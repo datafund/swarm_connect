@@ -32,6 +32,8 @@ RAW = ('Missing or invalid parameters.\nDouble check you have provided the corre
        'Request body: {"method":"eth_sendRawTransaction","params":["0x02f8b1"]}')
 CODE = "invalid_exact_evm_nonce_already_used"
 PAYER = "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+# The signer of create_valid_payment_header(): the payer a facilitator reports (#647).
+SIGNER = "0x1234567890abcdef1234567890abcdef12345678"
 
 
 def _assert_hidden(r, placeholder=True):
@@ -137,7 +139,7 @@ def test_outcome_unknown_refusal_hides_free_text(env):
     # free text is itself an unknown outcome, a 502, so the 409's `reason`
     # comes from a verify refusal or a listed settle code).
     fac = _facilitator(RuntimeError("facilitator down"))
-    good = VerifyResponse(isValid=True, payer=PAYER)
+    good = VerifyResponse(isValid=True, payer=SIGNER)
     fac.verify = AsyncMock(side_effect=[good, _verify_rejects(RAW)])
     header = create_valid_payment_header()
     assert _run(fac, header=header).status_code == 502
@@ -150,7 +152,7 @@ def test_outcome_unknown_refusal_hides_free_text(env):
 
 def test_outcome_unknown_verify_refusal_hides_free_text(env):
     fac = _facilitator(RuntimeError("facilitator down"))
-    good = VerifyResponse(isValid=True, payer=PAYER)
+    good = VerifyResponse(isValid=True, payer=SIGNER)
     fac.verify = AsyncMock(side_effect=[good, _verify_rejects(RAW)])
     header = create_valid_payment_header()
     assert _run(fac, header=header).status_code == 502

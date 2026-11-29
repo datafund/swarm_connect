@@ -561,8 +561,8 @@ class Settings(BaseSettings):
     # 1 TB, far above any legitimate top-up.
     BANDWIDTH_CREDIT_MAX_TOPUP_MB: int = 1_000_000
 
-    # === JSON Body Limits ===
-    MAX_JSON_BODY_BYTES: int = 1_048_576  # Maximum JSON body size (1 MB)
+    # === Request Body Limits ===
+    MAX_JSON_BODY_BYTES: int = 1_048_576  # Maximum request body size, any Content-Type except upload routes (1 MB, #717)
     MAX_JSON_DEPTH: int = 20  # Maximum JSON nesting depth
 
     # === Global Rate Limiting ===

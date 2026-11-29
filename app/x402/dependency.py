@@ -12,11 +12,13 @@ settlement and response headers.
 """
 import json
 import logging
+import time
 from typing import Optional
 
 from fastapi import HTTPException, Request
 
 from app.x402.models_v1 import PaymentPayload
+from app.x402.models_v2 import UINT_STRING_RE
 from app.x402.facilitator_client import FacilitatorClient
 
 from app.core.config import settings
@@ -520,6 +522,111 @@ def _decode_v1_payment(header_value, payment_requirements):
     return payment_payload
 
 
+# The shortest lifetime an authorization may have left when it is accepted
+# (#646). The facilitator checks the window at verify, but a paid route that
+# settles after its work (the middleware fallback) settles later: an
+# authorization valid at verify and expired at settle would get its work done
+# and its settlement refused. Standard clients sign validBefore = now +
+# maxTimeoutSeconds (300), so 120 s leaves 180 s for the client's delay and
+# clock skew, and guarantees 120 s from here to validBefore for the work and
+# the settle call.
+AUTHORIZATION_MIN_REMAINING_SECONDS = 120
+
+
+def _now() -> int:
+    """Wall-clock Unix seconds, the time base of validAfter and validBefore."""
+    return int(time.time())
+
+
+# EIP-3009 validAfter and validBefore are uint256: at most 78 decimal digits.
+_UINT256_MAX = 2 ** 256 - 1
+_UINT256_MAX_DIGITS = len(str(_UINT256_MAX))
+
+
+def _uint256_or_none(value) -> Optional[int]:
+    """A window value as an int if it is a decimal string of a uint256, else None.
+
+    The length is checked before int(): a longer string would only waste
+    time, and past Python's integer string limit (4300 digits) int() raises
+    ValueError. Anything unexpected is None, the malformed case, so no
+    exception leaves the check.
+    """
+    try:
+        if not isinstance(value, str) or len(value) > _UINT256_MAX_DIGITS or not UINT_STRING_RE.match(value):
+            return None
+        number = int(value)
+        return number if number <= _UINT256_MAX else None
+    except Exception:
+        return None
+
+
+def _authorization_window_refusal(payment_payload, payment_requirements, version: int) -> Optional[HTTPException]:
+    """The refusal of an authorization whose window cannot be used, else None.
+
+    Same for v1 and v2: both carry the EIP-3009 authorization at
+    payload.authorization. The v2 model already requires validAfter and
+    validBefore to be decimal integer strings; the v1 model takes any string
+    (it copies x402 1.0.0), so the same rule is applied here, failing closed:
+    a value that is not a plain decimal string ("0x...", "-1", "", " 1"), or
+    not a uint256 (more than 78 digits, or above 2**256 - 1, which the v2
+    model does not bound either), is 400 PAYMENT_HEADER_INVALID, the code v2 gives a non-decimal value at
+    decode and v1 an X-PAYMENT it cannot use (#639). Otherwise a 402 for one that is not
+    valid yet or expires too soon.
+    """
+    auth = getattr(getattr(payment_payload, "payload", None), "authorization", None)
+    raw = {"validAfter": getattr(auth, "valid_after", None),
+           "validBefore": getattr(auth, "valid_before", None)}
+    parsed, malformed = {}, []
+    for name, value in raw.items():
+        parsed[name] = _uint256_or_none(value)
+        if parsed[name] is None:
+            malformed.append(f"payload.authorization.{name}")
+    if malformed:
+        header = PAYMENT_SIGNATURE_HEADER if version == 2 else X_PAYMENT_HEADER
+        logger.warning(f"x402: refusing a payment authorization whose window is not decimal "
+                       f"({', '.join(malformed)}, version={version})")
+        return HTTPException(status_code=400, detail={
+            "code": "PAYMENT_HEADER_INVALID",
+            "message": (f"The {header} payment is not well formed ({', '.join(malformed)}): "
+                        f"validAfter and validBefore must be uint256 values (0 to 2**256 - 1) "
+                        f"written as decimal strings. Nothing was charged."),
+            "fields": malformed,
+        })
+    valid_after, valid_before = parsed["validAfter"], parsed["validBefore"]
+    now = _now()
+    if valid_after >= now:
+        message = ("The payment authorization is not valid yet: its validAfter is not in the past. "
+                   "Sign a new payment for the offer in accepts, with validAfter before the current "
+                   "time (standard x402 clients use 0 or a time shortly before signing). "
+                   "Nothing was charged.")
+        logger.warning(f"x402: refusing a payment authorization that is not valid yet "
+                       f"(validAfter {valid_after - now} s from now)")
+        return HTTPException(status_code=402, detail={
+            "code": "PAYMENT_AUTHORIZATION_NOT_YET_VALID",
+            "message": message,
+            "x402Version": X402_VERSION,
+            "error": message,
+            "accepts": [payment_requirements.model_dump(by_alias=True)],
+        })
+    if valid_before - now < AUTHORIZATION_MIN_REMAINING_SECONDS:
+        message = (f"The payment authorization expires too soon: the gateway needs at least "
+                   f"{AUTHORIZATION_MIN_REMAINING_SECONDS} seconds before its validBefore to complete "
+                   f"and settle this request. Sign a new payment for the offer in accepts, right "
+                   f"before sending it, with validBefore maxTimeoutSeconds after signing. "
+                   f"Nothing was charged.")
+        logger.warning(f"x402: refusing a payment authorization that expires too soon "
+                       f"({valid_before - now} s left, at least "
+                       f"{AUTHORIZATION_MIN_REMAINING_SECONDS} s needed)")
+        return HTTPException(status_code=402, detail={
+            "code": "PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON",
+            "message": message,
+            "x402Version": X402_VERSION,
+            "error": message,
+            "accepts": [payment_requirements.model_dump(by_alias=True)],
+        })
+    return None
+
+
 async def settle_payment_if_offered(request: Request) -> None:
     """Settle an x402 payment when one is presented; otherwise let the request pass.
 
@@ -858,22 +965,6 @@ async def require_x402_payment(request: Request) -> None:
                 "accepts": [payment_requirements.model_dump(by_alias=True)],
             },
         )
-    # An Idempotency-Key is scoped to the `from` of the authorization the
-    # facilitator verified. If the facilitator reports a different payer, that
-    # identity is not one to hand someone's stored result to.
-    verified_payer = getattr(verify_response, "payer", None)
-    if (request.headers.get("Idempotency-Key") is not None and verified_payer
-            and str(verified_payer).lower() != auth_key[0]):
-        logger.warning(f"x402: facilitator payer {verified_payer} differs from authorization signer")
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "x402Version": X402_VERSION,
-                "error": "Payment verification failed: payer does not match the authorization.",
-                "accepts": [payment_requirements.model_dump(by_alias=True)],
-            },
-        )
-
     # An authorization whose settlement got no answer AFTER its work ran (the
     # middleware fallback) never runs the work again, also once its
     # reservation has lapsed (#553). One whose settlement got no answer before
@@ -889,6 +980,36 @@ async def require_x402_payment(request: Request) -> None:
         logger.warning(f"x402: retry of an authorization whose settlement outcome is unknown "
                        f"after its work ran, from {client_ip}")
         raise outcome_unknown_refusal(auth_key, where="after_work", request=request)
+
+    # The verified payer becomes the owner of what this request buys, so it
+    # must be the wallet that signed the authorization (#647). Before #647
+    # this was checked only on a request with an Idempotency-Key; without one,
+    # a verify answer naming another wallet was settled and served. Now every
+    # paid request, in both x402 versions and on both settle paths, is refused
+    # here with the 402 the keyed path always gave (pinned by the v1 goldens).
+    # After the 409s above, so a retry that may have been charged is still
+    # told to check its nonce; before the reservation, the Idempotency-Key
+    # lookup and the #646 window check, so nothing is left to release.
+    # normalize_address: letter case and a missing 0x are not a difference.
+    # `payer` is an address here (checked above).
+    if normalize_address(payer) != auth_key[0]:
+        logger.warning(f"x402: facilitator reported payer {payer!r}, but the authorization is "
+                       f"signed by {auth_key[0]!r}; refused before settlement")
+        if unknown_kind is not None:
+            # A retry of an authorization whose settlement before its work got
+            # no answer (BEFORE_WORK; AFTER_WORK is refused above): it may
+            # already have been charged, so never a payable 402. Its 409, as
+            # for a refusal at verify, and nothing is settled.
+            raise outcome_unknown_refusal(auth_key, "payer_mismatch",
+                                          where="verify", request=request)
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "x402Version": X402_VERSION,
+                "error": "Payment verification failed: payer does not match the authorization.",
+                "accepts": [payment_requirements.model_dump(by_alias=True)],
+            },
+        )
 
     if not replay_guard.reserve(auth_key):
         logger.warning(f"x402: Payment authorization reused by {client_ip}")
@@ -944,7 +1065,31 @@ async def require_x402_payment(request: Request) -> None:
         from app.x402.accept_gate import refusal
         raise refusal(gate_reason)
 
-    logger.info(f"x402: Payment verified for payer {verify_response.payer}")
+    # The authorization must stay valid until this request has settled (#646),
+    # also on a route that settles after its work. Checked only now, so a
+    # replay, a 409 and the "already used" 402 keep their answers. Not for a
+    # retry whose earlier settlement before its work got no answer: it may
+    # already have been charged, and settles at most once (a refusal there is
+    # its 409), so it is never told to sign a new payment.
+    if unknown_kind is None:
+        try:
+            window_refusal = _authorization_window_refusal(payment_payload, payment_requirements,
+                                                           2 if paid_v2 else 1)
+        except BaseException:
+            # Nothing was settled: never leave the reservation or the key held.
+            replay_guard.release(auth_key)
+            if idempotency_id is not None:
+                from app.x402.idempotency import idempotency_store
+                idempotency_store.abandon(*idempotency_id)
+            raise
+        if window_refusal is not None:
+            replay_guard.release(auth_key)
+            if idempotency_id is not None:
+                from app.x402.idempotency import idempotency_store
+                idempotency_store.abandon(*idempotency_id)
+            raise window_refusal
+
+    logger.info(f"x402: Payment verified for payer {auth_key[0]}")
     # The protocol version is the one this request was dispatched on, decided
     # by its payment header (X-PAYMENT is v1, PAYMENT-SIGNATURE is v2; D2/D7 in
     # #596), never the x402Version inside the client's payload (#601). Read by
@@ -954,7 +1099,11 @@ async def require_x402_payment(request: Request) -> None:
 
     # Store payment info on request.state for middleware settlement
     request.state.x402_mode = "paid"
-    request.state.x402_payer = payer
+    # The canonical signer (#647): the same wallet as the facilitator's payer
+    # after the check above, in one spelling (lowercase, 0x), so the handlers,
+    # the bandwidth ledger, the ownership registry, the receipt and the audit
+    # records agree with the Idempotency-Key and replay paths, which use it too.
+    request.state.x402_payer = auth_key[0]
     request.state.x402_payment = payment_payload
     request.state.x402_requirements = payment_requirements
     # The gateway's v2 offer, sent to the facilitator for a v2 payment (#607).

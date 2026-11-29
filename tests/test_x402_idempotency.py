@@ -600,6 +600,34 @@ def test_credit_token_is_not_stored_and_replay_gets_the_current_one(fac, tmp_pat
     assert bought == ["credit"] and fac.settle.await_count == 1
 
 
+@pytest.mark.parametrize("reported", [ALICE[2:], ALICE[2:].upper(), ALICE.upper().replace("0X", "0x")],
+                         ids=["no-0x", "no-0x-upper", "upper"])
+def test_credit_and_its_replay_use_one_account_whatever_the_payer_spelling(fac, tmp_path, monkeypatch, reported):
+    """#647: a facilitator payer in another spelling of the signer is accepted,
+    and the handler gets the canonical signer, the same account the
+    Idempotency-Key replay fills the token from. Before, the handler got the
+    facilitator's spelling (the ledger only lowercases: `a1…` and `0xa1…` were
+    two accounts)."""
+    import app.x402.idempotency as idem
+    from app.services.bandwidth_credit import bandwidth_credit_manager
+    store = IdempotencyStore(state_file=str(tmp_path / "idem.json"))
+    monkeypatch.setattr(idem, "idempotency_store", store)
+    accounts = []
+    monkeypatch.setattr(bandwidth_credit_manager, "issue_token",
+                        MagicMock(side_effect=lambda addr: accounts.append(addr) or "tok"))
+    fac.verify = AsyncMock(return_value=VerifyResponse(isValid=True, payer=reported))
+    app, bought = _app(fac)
+    c = TestClient(app)
+    first = _post(c, path="/api/v1/chunks/credit", body={})
+    assert first.status_code == 200, first.text
+    assert first.json()["address"] == ALICE
+    retry = _post(c, path="/api/v1/chunks/credit", body={})
+    assert retry.headers["Idempotent-Replayed"] == "true"
+    assert retry.json()["address"] == ALICE
+    assert accounts == [ALICE, ALICE]          # the credit and the replay: one account
+    assert bought == ["credit"] and fac.settle.await_count == 1
+
+
 def test_malformed_entry_makes_the_store_unavailable(tmp_path):
     path = tmp_path / "idem.json"
     path.write_text(json.dumps({"entries": {"abc": {"state": "done", "expires": 9e12}}}))
