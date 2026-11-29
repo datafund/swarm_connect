@@ -240,10 +240,10 @@ async def validation_exception_handler(request, exc: RequestValidationError):
     )
 
 
-# Add JSON body size and depth limiting (protects against nested-JSON DoS)
+# Add request body size limiting (every Content-Type, #717) and JSON depth limiting
 from app.middleware.body_limit import BodyLimitMiddleware
 app.add_middleware(BodyLimitMiddleware)
-logger.info(f"JSON body limits enabled: max {settings.MAX_JSON_BODY_BYTES} bytes, max depth {settings.MAX_JSON_DEPTH}")
+logger.info(f"Request body limits enabled: max {settings.MAX_JSON_BODY_BYTES} bytes, max depth {settings.MAX_JSON_DEPTH}")
 
 # Global per-IP rate limiting, whether or not x402 is enabled (#352).
 #

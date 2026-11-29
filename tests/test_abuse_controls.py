@@ -53,12 +53,23 @@ def test_json_limits_apply_without_or_with_variant_content_type(monkeypatch, hea
     assert client.post("/echo", content=b"x" * 200, headers=headers).status_code == 413
 
 
-def test_binary_and_multipart_bodies_are_not_inspected(monkeypatch):
+def test_binary_bodies_are_not_depth_scanned(monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "MAX_JSON_BODY_BYTES", 100)
+    monkeypatch.setattr(settings, "MAX_JSON_DEPTH", 3)
+    client = TestClient(_app(BodyLimitMiddleware))
+    r = client.post("/echo", content=b"[" * 50, headers={"content-type": "application/octet-stream"})
+    assert r.status_code == 200
+
+
+def test_binary_bodies_over_the_size_limit_are_refused(monkeypatch):
+    """Size applies to every body, not only JSON ones (#717): FastAPI reads a
+    non-form route's body whatever its Content-Type."""
     from app.core.config import settings
     monkeypatch.setattr(settings, "MAX_JSON_BODY_BYTES", 100)
     client = TestClient(_app(BodyLimitMiddleware))
     r = client.post("/echo", content=b"[" * 500, headers={"content-type": "application/octet-stream"})
-    assert r.status_code == 200
+    assert (r.status_code, r.json()["code"]) == (413, "BODY_TOO_LARGE")
 
 
 def test_ipv6_rotation_shares_one_spend_budget(monkeypatch, tmp_path):
