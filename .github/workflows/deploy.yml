@@ -485,6 +485,51 @@ jobs:
             esac
           done < <(settings) > /opt/swarm_connect.env
 
+      - name: write compose env file
+        # The monitoring credentials for compose's .env (Alloy reads them in
+        # docker-compose.host.yml). Through env:, like the gateway env files
+        # (#654), and in their own step (#720): in the deploy step's env: they
+        # would be in the shell environment of every `docker compose` command
+        # there, and compose prefers the shell environment over .env. The file
+        # goes to $RUNNER_TEMP because the deploy step replaces the checkout
+        # that holds .env; the deploy step copies it in after the swap.
+        env:
+          GRAFANA_CLOUD_PROM_USERNAME: ${{ secrets.GRAFANA_CLOUD_PROM_USERNAME }}
+          GRAFANA_CLOUD_API_TOKEN: ${{ secrets.GRAFANA_CLOUD_API_TOKEN }}
+          GRAFANA_CLOUD_LOKI_URL: ${{ secrets.GRAFANA_CLOUD_LOKI_URL }}
+          GRAFANA_CLOUD_LOKI_USERNAME: ${{ secrets.GRAFANA_CLOUD_LOKI_USERNAME }}
+        run: |
+          # Every name below is written as NAME=<value of $NAME from env:>.
+          # tests/test_deploy_compose_env.py checks both lists match.
+          settings() {
+            cat << 'EOF'
+          GRAFANA_CLOUD_PROM_USERNAME
+          GRAFANA_CLOUD_API_TOKEN
+          GRAFANA_CLOUD_LOKI_URL
+          GRAFANA_CLOUD_LOKI_USERNAME
+          EOF
+          }
+
+          # Refuse a value with a newline or another control character before
+          # anything is written. Name the secret only; never print the value.
+          LC_ALL=C
+          bad=0
+          while IFS= read -r line; do
+            case ${!line} in
+              *[[:cntrl:]]*)
+                echo "::error title=Invalid deploy setting::$line contains a newline or another control character. Fix the GitHub secret $line and re-run the deploy; nothing was deployed."
+                bad=1 ;;
+            esac
+          done < <(settings)
+          [ "$bad" = 0 ] || exit 1
+
+          : "${RUNNER_TEMP:?RUNNER_TEMP is not set}"
+          out="$RUNNER_TEMP/swarm_connect_compose.env"
+          touch "$out" && chmod 600 "$out"
+          while IFS= read -r line; do
+            printf '%s=%s\n' "$line" "${!line}"
+          done < <(settings) > "$out"
+
       - name: deploy
         run: |
           # Which service this branch owns. Chosen first, before the checkout
@@ -523,13 +568,11 @@ jobs:
           rm -rf swarm_connect.old
           cd swarm_connect
           # Monitoring credentials: owner-only, like the gateway env files.
+          # Written by the "write compose env file" step (#720), so they never
+          # enter this step's environment or script text.
           touch .env && chmod 600 .env
-          cat > .env << EOF
-          GRAFANA_CLOUD_PROM_USERNAME=${{ secrets.GRAFANA_CLOUD_PROM_USERNAME }}
-          GRAFANA_CLOUD_API_TOKEN=${{ secrets.GRAFANA_CLOUD_API_TOKEN }}
-          GRAFANA_CLOUD_LOKI_URL=${{ secrets.GRAFANA_CLOUD_LOKI_URL }}
-          GRAFANA_CLOUD_LOKI_USERNAME=${{ secrets.GRAFANA_CLOUD_LOKI_USERNAME }}
-          EOF
+          : "${RUNNER_TEMP:?RUNNER_TEMP is not set}"
+          cat "$RUNNER_TEMP/swarm_connect_compose.env" > .env
           # Host-specific compose settings (Bee endpoints, COMPOSE_PROFILES, p2p
           # ports, ...). Lives outside the clone so it survives the rm -rf above.
           # Absent on hosts that need no overrides -> defaults in docker-compose.yml
