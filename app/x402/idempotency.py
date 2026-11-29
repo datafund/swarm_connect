@@ -50,8 +50,9 @@ How a retry is matched, and why in this order:
   purchase; a 402 invites paying again.
 
 Entries live 24 hours, are persisted, and are capped at
-X402_IDEMPOTENCY_MAX_ENTRIES (completed entries are evicted, oldest first,
-before pending ones). The whole file is rewritten on each change, which is
+X402_IDEMPOTENCY_MAX_ENTRIES (only completed entries are evicted, oldest
+first; while entries that did not complete fill it, a new key gets 503,
+unpaid). The whole file is rewritten on each change, which is
 fine at that size. An unreadable state file is kept as it is and the feature
 fails closed: keyed paid requests get 503 until it is repaired, because
 running with an empty store would charge every retry again. Unkeyed requests
@@ -405,13 +406,15 @@ class IdempotencyStore:
         excess = len(self._entries) - max(1, settings.X402_IDEMPOTENCY_MAX_ENTRIES)
         if excess <= 0:
             return
-        # Completed entries first: losing one only means a late retry pays
-        # again. A settled-pending entry is the record that a payment was taken.
-        order = sorted(self._entries, key=lambda k: (self._entries[k].get("state") != DONE,
-                                                     self._entries[k].get("created", 0)))
+        # Completed entries only: losing one only means a late retry pays
+        # again. Any other entry is the record that a payment was (or may have
+        # been) taken, so it is never evicted; begin refuses new keys instead.
+        order = sorted((k for k, v in self._entries.items() if v.get("state") == DONE),
+                       key=lambda k: self._entries[k].get("created", 0))
         for k in order[:excess]:
             del self._entries[k]
-        logger.warning("Idempotency store over X402_IDEMPOTENCY_MAX_ENTRIES; evicted %d oldest", excess)
+        logger.warning("Idempotency store over X402_IDEMPOTENCY_MAX_ENTRIES; evicted %d oldest completed",
+                       min(excess, len(order)))
 
     def begin(self, eid: str, request_hash: str, auth: str,
               version: int = 1) -> Tuple[str, Optional[dict], Optional[str]]:
@@ -454,6 +457,12 @@ class IdempotencyStore:
                 if stored != version:
                     return "version_mismatch", entry, None
             return entry["state"], entry, None
+        # Paid entries that did not complete are never evicted: while they and
+        # the running claims fill the cap, a new key is refused, unpaid.
+        held = {k for k, v in self._entries.items() if v.get("state") != DONE} | set(self._pending)
+        if len(held) >= max(1, settings.X402_IDEMPOTENCY_MAX_ENTRIES):
+            logger.warning("Idempotency store full of entries that did not complete; refusing a new key")
+            return "unavailable", None, None
         token = secrets.token_hex(8)
         self._pending[eid] = (request_hash, now + IN_FLIGHT_TIMEOUT_SECONDS, token)
         # Set for this claim, or cleared, so no earlier claim's marker survives.
@@ -906,7 +915,8 @@ async def arecord_settling(request: Request) -> bool:
     """record_settling off the event loop, bounded, fail-closed: True when the
     "settling" entry is on disk (or the request has no key). False when it
     could not be written within X402_SETTLEMENT_STATE_WRITE_TIMEOUT_SECONDS,
-    or the store is unavailable: the caller must not settle (503), like a
+    the store is unavailable, or the key is no longer this request's (its
+    claim lapsed and another request holds it): the caller must not settle (503), like a
     failed write-ahead. The entry is then taken back, so a retry with the key
     is not told the outcome is unknown."""
     idem = getattr(request.state, "x402_idempotency_id", None)
@@ -921,7 +931,7 @@ async def arecord_settling(request: Request) -> bool:
     auth_key = getattr(request.state, "x402_auth_key", None)
     if not idempotency_store.mark_settling(idem[0], idem[1], auth_hash(auth_key) if auth_key else None,
                                            auth_key[1] if auth_key else None, persist="none"):
-        return True     # the key is no longer this request's: nothing to record
+        return False    # the key is no longer this request's: it must not settle under it
     try:
         written = await idempotency_store.apersist(timeout)
     except BaseException:
