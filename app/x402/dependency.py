@@ -858,6 +858,13 @@ async def require_x402_payment(request: Request) -> None:
                          "Retry-After": str(stats.get("window_seconds", 60))},
             )
 
+    # The credit route's own 404 while chunk upload is off, given before a
+    # payment is verified and before a stored Idempotency-Key result is replayed.
+    from app.api.endpoints.chunks import top_up_credit
+    if (not settings.CHUNK_UPLOAD_ENABLED
+            and getattr(request.scope.get("route"), "endpoint", None) is top_up_credit):
+        raise HTTPException(status_code=404, detail="Chunk upload is not enabled on this gateway.")
+
     # The requirements sent to the facilitator: the v1 ones, or for v2 the
     # gateway's own v2 offer (never the client's `accepted`, #607).
     facilitator_requirements = payment_requirements

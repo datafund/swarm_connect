@@ -6,6 +6,7 @@
 - A stamp extension spends the amount that was priced.
 - The offer in micro-units is the exact price, not one below it.
 - A settle refusal is definite only for an ASCII listed code.
+- The credit top-up is refused before payment while chunk upload is off.
 """
 import asyncio
 import base64
@@ -257,3 +258,26 @@ def test_settle_refusal_with_a_non_ascii_reason_is_not_definite():
     kelvin = listed.replace("k", "K")      # KELVIN SIGN lower-cases to "k"
     assert kelvin.lower() == listed
     assert settle_refusal_is_definite(kelvin, None) is False
+
+
+# --- chunk credit while chunk upload is off ---------------------------------
+
+
+def test_credit_top_up_is_refused_before_payment_while_chunk_upload_is_off(x402_on, monkeypatch):
+    """A stored result for the credit route is not replayed once the feature is
+    off: the request gets the route's 404 before it is verified or looked up."""
+    from app.api.endpoints import chunks
+    monkeypatch.setattr(settings, "CHUNK_UPLOAD_ENABLED", True)
+    f = _facilitator()
+    monkeypatch.setattr("app.x402.dependency._get_facilitator_client", lambda: f)
+    client = TestClient(_gateway(f, chunks.router, "/api/v1/chunks"))
+    url = "/api/v1/chunks/credit?mb=100"
+    first = client.post(url, headers={"X-PAYMENT": pay(), "Idempotency-Key": "c1"})
+    assert first.status_code == 201, first.text
+    assert f.verify.await_count == 1 and f.settle.await_count == 1
+
+    monkeypatch.setattr(settings, "CHUNK_UPLOAD_ENABLED", False)
+    retry = client.post(url, headers={"X-PAYMENT": pay(), "Idempotency-Key": "c1"})
+    assert retry.status_code == 404, retry.text
+    assert "Idempotent-Replayed" not in retry.headers
+    assert f.verify.await_count == 1 and f.settle.await_count == 1
