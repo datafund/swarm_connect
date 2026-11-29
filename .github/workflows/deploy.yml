@@ -744,5 +744,50 @@ jobs:
           echo "=== Health check from localhost ==="
           curl -s "http://localhost:${PORT}/health" 2>&1 || echo "Cannot reach container"
           echo ""
-          echo "=== Env file (redacted) ==="
-          cat "$ENV_FILE" 2>/dev/null | grep -vE 'PRIVATE_KEY|SECRET|TOKEN' | head -20 || echo "Env file not found"
+          # Key names only (#515). This log is public and repository variables
+          # are not masked, so a denylist of names (it used to drop only
+          # PRIVATE_KEY|SECRET|TOKEN) printed addresses and URLs, and would
+          # print any future sensitive setting. Each key shows as set or empty;
+          # only the allowlist below shows its value, and only when the value
+          # is short and plain. A line that is not NAME=value is named by its
+          # number, never by its content.
+          echo "=== Env file: key names, values hidden except an allowlist (#515) ==="
+          if [ -r "$ENV_FILE" ]; then
+            LC_ALL=C
+            n=0; keys=0; empty=0
+            while IFS= read -r line || [ -n "$line" ]; do
+              n=$((n + 1))
+              case $line in
+                ''|'#'*) continue ;;
+              esac
+              key=${line%%=*}
+              value=${line#*=}
+              case $line in
+                *=*) ;;
+                *) echo "line $n: not NAME=value (not shown)"; continue ;;
+              esac
+              case $key in
+                ''|[!A-Z]*|*[!A-Z0-9_]*) echo "line $n: not NAME=value (not shown)"; continue ;;
+              esac
+              keys=$((keys + 1))
+              if [ -z "$value" ]; then
+                empty=$((empty + 1))
+                echo "$key (empty)"
+                continue
+              fi
+              case $key in
+                GATEWAY_ENVIRONMENT|X402_ENABLED|X402_NETWORK|X402_PROTOCOL_VERSIONS|\
+                X402_FREE_TIER_ENABLED|X402_ALLOW_TESTNET_PAID_BYPASS|STAMP_POOL_ENABLED|\
+                STAMP_PURCHASE_FOR_OTHERS_ENABLED|NOTARY_ENABLED|CHUNK_UPLOAD_ENABLED|\
+                RATE_LIMIT_ENABLED|METRICS_ENABLED)
+                  case $value in
+                    *[!A-Za-z0-9._,-]*) echo "$key (set)" ;;
+                    *) if [ "${#value}" -le 40 ]; then echo "$key=$value"; else echo "$key (set)"; fi ;;
+                  esac ;;
+                *) echo "$key (set)" ;;
+              esac
+            done < "$ENV_FILE"
+            echo "$keys keys, $empty empty"
+          else
+            echo "Env file not found or not readable"
+          fi
