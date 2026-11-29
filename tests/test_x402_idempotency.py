@@ -299,7 +299,9 @@ def test_facilitator_payer_must_match_signer_for_keyed_requests(fac):
     fac.verify.side_effect = None
     fac.verify.return_value = VerifyResponse(isValid=True, payer=MALLORY)
     r = _post(TestClient(app))
-    assert r.status_code == 402 and fac.settle.await_count == 0
+    # 502 with no offer since #740 (was the 402 with accepts).
+    assert r.status_code == 502 and fac.settle.await_count == 0
+    assert r.json()["detail"]["code"] == "PAYMENT_FACILITATOR_PAYER_MISMATCH"
 
 
 def test_unreadable_state_fails_closed_without_overwriting(fac, tmp_path, monkeypatch):

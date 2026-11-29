@@ -992,7 +992,10 @@ async def require_x402_payment(request: Request) -> None:
     # this was checked only on a request with an Idempotency-Key; without one,
     # a verify answer naming another wallet was settled and served. Now every
     # paid request, in both x402 versions and on both settle paths, is refused
-    # here with the 402 the keyed path always gave (pinned by the v1 goldens).
+    # here with 502 PAYMENT_FACILITATOR_PAYER_MISMATCH and no offer (#740):
+    # the facilitator's answer contradicts the signed authorization, which is
+    # an upstream fault, and a 402 with accepts would invite an x402 client to
+    # sign and pay again against the same facilitator.
     # After the 409s above, so a retry that may have been charged is still
     # told to check its nonce; before the reservation, the Idempotency-Key
     # lookup and the #646 window check, so nothing is left to release.
@@ -1010,11 +1013,15 @@ async def require_x402_payment(request: Request) -> None:
             raise outcome_unknown_refusal(auth_key, "payer_mismatch",
                                           where="verify", request=request)
         raise HTTPException(
-            status_code=402,
+            status_code=502,
             detail={
-                "x402Version": X402_VERSION,
-                "error": "Payment verification failed: payer does not match the authorization.",
-                "accepts": [payment_requirements.model_dump(by_alias=True)],
+                "code": "PAYMENT_FACILITATOR_PAYER_MISMATCH",
+                "message": ("The payment facilitator verified this payment for a different wallet "
+                            "than the one that signed it, so the gateway did not accept it. Nothing "
+                            "was settled or charged by this request. Your payment is not at fault: "
+                            "do not sign a new payment because of this answer. Retry later; if it "
+                            "repeats, report it to the gateway's support contact (support_contact "
+                            "on GET /)."),
             },
         )
 

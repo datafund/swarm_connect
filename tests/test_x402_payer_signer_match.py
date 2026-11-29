@@ -7,9 +7,13 @@ one, a verify answer naming another wallet reached settle and was served.
 
 require_x402_payment now refuses that on every paid request, in both x402
 versions, on both settle paths, before the reservation, the Idempotency-Key
-lookup, the #646 window check, any work and any settle. The answer is the
-402 the keyed path always gave, byte for byte as the v1 goldens pin it
-(tests/golden/x402_v1, `payer_mismatch`). The comparison is
+lookup, the #646 window check, any work and any settle. The answer is
+502 PAYMENT_FACILITATOR_PAYER_MISMATCH (#740), with no offer: the
+facilitator's answer contradicts the signed authorization, the payment is
+not at fault, and an x402 client must not be invited to sign again. The v1
+goldens pin it (tests/golden/x402_v1, `payer_mismatch`). A retry that may
+already have been charged (an earlier settlement got no answer) gets its
+409 instead. The comparison is
 normalize_address(payer) == signer: letter case and a missing 0x do not
 count as a difference.
 
@@ -30,7 +34,7 @@ MAIN = ("POST", "/api/v1/stamps/")      # settles in the handler, before its wor
 PATHS = [MAIN, FALLBACK]                # FALLBACK: settled by the middleware after the work
 VERSIONS = [1, 2]
 KEYED = [False, True]
-MISMATCH_ERROR = "Payment verification failed: payer does not match the authorization."
+MISMATCH_CODE = "PAYMENT_FACILITATOR_PAYER_MISMATCH"
 
 
 def _send(client, route, headers):
@@ -45,10 +49,20 @@ def _headers(version, offer, nonce=None, key=None):
 
 
 def _assert_mismatch(r, fac):
-    assert r.status_code == 402, r.text
-    body = _v1_body_402(r)          # accepts; PAYMENT-REQUIRED with v2 enabled
-    assert body["error"] == MISMATCH_ERROR
-    assert body["code"] == "HTTP_402"   # the generic code, as the keyed path always had
+    assert r.status_code == 502, r.text
+    body = r.json()
+    assert body["code"] == MISMATCH_CODE
+    detail = body["detail"]
+    assert detail["code"] == MISMATCH_CODE
+    for part in (body, detail):         # no offer anywhere: nothing to sign again from
+        assert "accepts" not in part and "x402Version" not in part and "error" not in part
+    assert "PAYMENT-REQUIRED" not in r.headers
+    message = body["message"]
+    assert message == detail["message"]
+    assert "Nothing was settled or charged by this request" in message
+    assert "do not sign a new payment" in message
+    assert "Retry later" in message and "report it to" in message
+    assert "refund" not in message.lower()
     assert v2h.RAN == []
     assert fac.paths() == ["verify"]
 
