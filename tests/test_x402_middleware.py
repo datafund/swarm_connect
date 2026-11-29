@@ -121,7 +121,9 @@ class TestGetClientIP:
         """
         request = MagicMock(spec=Request)
         request.headers = {"X-Forwarded-For": "203.0.113.50, 70.41.3.18"}
-        request.client = None
+        # The proxy's own address, inside TRUSTED_PROXY_CIDRS (#723).
+        request.client = MagicMock()
+        request.client.host = "127.0.0.1"
         assert get_client_ip(request) == "70.41.3.18"
 
     def test_real_ip_header_is_ignored(self):

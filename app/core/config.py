@@ -1,4 +1,5 @@
 # app/core/config.py
+import ipaddress
 import os
 from typing import Optional, List
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -49,6 +50,59 @@ def parse_x402_protocol_versions(value) -> tuple:
     if not tokens or any(t not in ("1", "2") for t in tokens) or len(set(tokens)) != len(tokens):
         raise ValueError("X402_PROTOCOL_VERSIONS must be 1, 1,2 or 2")
     return tuple(sorted(int(t) for t in tokens))
+
+
+# The peers allowed to say who the caller is through X-Forwarded-For (#723):
+# loopback and the private ranges, the same list as Caddy's `private_ranges`.
+# The hosted proxy reaches the gateway either over loopback or, inside the
+# container, from the Docker bridge gateway (a 172.16.0.0/12 address by
+# default); both are covered. Which of the two the hosted peer actually is has
+# not been measured (hypothesis).
+DEFAULT_TRUSTED_PROXY_CIDRS = "127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+
+# TRUSTED_PROXY_CIDRS value meaning "any peer, or none": the behaviour before #723.
+TRUST_ANY_PEER = "*"
+
+
+def parse_trusted_proxy_cidrs(value):
+    """TRUSTED_PROXY_CIDRS as TRUST_ANY_PEER or a tuple of ip_network (#723).
+
+    Comma-separated networks or bare addresses (a bare address is one host);
+    whitespace and empty entries are ignored, so the tuple can be empty. `*` on
+    its own trusts any peer. Raises ValueError for anything else: a network
+    with host bits set ("10.0.0.1/8", strict parsing, so a typo is not silently
+    widened), `*` mixed with networks, a zone id, an IPv4-mapped IPv6 network
+    ("::ffff:10.0.0.0/104": a mapped peer is matched as IPv4, so such an entry
+    could never match), or text that is not a network.
+    """
+    if not isinstance(value, str):
+        raise ValueError("TRUSTED_PROXY_CIDRS must be text: comma-separated networks, or *")
+    entries = [e.strip() for e in value.split(",") if e.strip()]
+    if TRUST_ANY_PEER in entries:
+        if len(entries) != 1:
+            raise ValueError("TRUSTED_PROXY_CIDRS: * means any peer and cannot be combined with networks")
+        return TRUST_ANY_PEER
+    networks = []
+    mapped = ipaddress.ip_network("::ffff:0:0/96")
+    for entry in entries:
+        try:
+            if "%" in entry:
+                raise ValueError("zone id")
+            net = ipaddress.ip_network(entry, strict=True)
+        except ValueError:
+            raise ValueError(
+                f"TRUSTED_PROXY_CIDRS: {entry[:64]!r} is not a network such as 10.0.0.0/8 "
+                "or an address (host bits must be zero)"
+            ) from None
+        if net.version == 6 and net.subnet_of(mapped):
+            ipv4 = ipaddress.ip_network(
+                (int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96))
+            raise ValueError(
+                f"TRUSTED_PROXY_CIDRS: {entry[:64]!r} is an IPv4-mapped IPv6 network, which "
+                f"never matches (mapped peers are checked as IPv4); use {ipv4} instead"
+            )
+        networks.append(net)
+    return tuple(networks)
 
 
 class Settings(BaseSettings):
@@ -530,6 +584,19 @@ class Settings(BaseSettings):
     # header with fewer entries than the setting falls back to the direct peer.
     TRUSTED_PROXY_HOPS: int = 1
 
+    # The connection peers whose X-Forwarded-For is read (#723), comma-separated
+    # networks or addresses. From any other peer the header is ignored and the
+    # peer itself is the caller, so a caller who reaches the gateway without
+    # going through the proxy cannot pick a new identity per request. The
+    # default is loopback plus the private ranges (DEFAULT_TRUSTED_PROXY_CIDRS),
+    # meant to cover the hosted Docker setup whichever peer it presents (that
+    # the hosted peer is in it is a hypothesis, not measured on the hosts); a
+    # peer outside it is logged once. `*` trusts any peer, the behaviour before
+    # #723. Not used when TRUSTED_PROXY_HOPS is 0, but still validated: an
+    # invalid entry fails at startup whatever the hops, an empty list only
+    # with hops above 0. IPv4-mapped IPv6 entries are refused; use IPv4.
+    TRUSTED_PROXY_CIDRS: str = DEFAULT_TRUSTED_PROXY_CIDRS
+
     RATE_LIMIT_ENABLED: bool = True  # Enable global rate limiting
     RATE_LIMIT_PER_MINUTE: int = 60  # Requests per minute per IP
     RATE_LIMIT_BURST: int = 10  # Extra burst capacity above per-minute limit
@@ -599,6 +666,31 @@ class Settings(BaseSettings):
                             "BEE_MAX_CONCURRENT_CALLS - BEE_RESERVED_BACKGROUND_CALLS")
         if problems:
             raise ValueError("; ".join(problems))
+        return self
+
+    @field_validator("TRUSTED_PROXY_CIDRS", mode="before")
+    @classmethod
+    def check_trusted_proxy_cidrs(cls, v):
+        """Fail at startup on an invalid entry; store the entries stripped (#723)."""
+        parsed = parse_trusted_proxy_cidrs(v)
+        if parsed == TRUST_ANY_PEER:
+            return TRUST_ANY_PEER
+        return ",".join(e.strip() for e in v.split(",") if e.strip())
+
+    @model_validator(mode="after")
+    def check_trusted_proxies_listed(self):
+        """An empty list with hops above 0 is refused (#723).
+
+        It would ignore every X-Forwarded-For and put every caller behind the
+        proxy in one bucket. It is more likely an empty variable than intent;
+        TRUSTED_PROXY_HOPS=0 says "ignore the headers" explicitly.
+        """
+        if self.TRUSTED_PROXY_HOPS > 0 and parse_trusted_proxy_cidrs(self.TRUSTED_PROXY_CIDRS) == ():
+            raise ValueError(
+                "TRUSTED_PROXY_CIDRS is empty but TRUSTED_PROXY_HOPS is above 0: list the "
+                "proxy's network, use * for any peer, or set TRUSTED_PROXY_HOPS=0 to ignore "
+                "forwarding headers"
+            )
         return self
 
     @field_validator("X402_BLACKLIST_IPS", "X402_WHITELIST_IPS", mode="before")

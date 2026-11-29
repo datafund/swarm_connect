@@ -55,6 +55,13 @@
 	#   Then set TRUSTED_PROXY_HOPS to the number of proxies, here 2.
 	# Each entry the gateway relies on must be a bare IP address (no port), or
 	# it uses the direct peer instead; X-Real-IP is not read at all (#697).
+	# The gateway reads the header only when the connection comes from a peer
+	# in TRUSTED_PROXY_CIDRS (default loopback and the private ranges, #723);
+	# from anyone else it uses the peer. Caddy connects to 127.0.0.1 below,
+	# and inside the container the peer is believed to be the Docker bridge
+	# address; both are in the default (not measured on the hosts). Only the
+	# proxy that connects to the gateway needs to be in that list, not one in
+	# front of it.
 	# Prometheus metrics are NOT public (#188). The endpoint exposed 146 series to
 	# anyone who asked: wallet addresses, BZZ and xDAI balances, gateway version,
 	# which features are enabled, and request volumes — a funding position, in

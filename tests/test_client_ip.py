@@ -25,6 +25,17 @@ CLIENT = "203.0.113.50"
 FORGED = "9.9.9.9"
 
 
+@pytest.fixture(autouse=True)
+def _any_peer_may_forward(monkeypatch):
+    """These tests pin how X-Forwarded-For is read once the peer may send it.
+
+    Since #723 only a peer in TRUSTED_PROXY_CIDRS may; `*` (any peer, or none)
+    is the configuration these tests were written for, so every assertion keeps
+    its meaning. Peers outside the list are tested in test_trusted_proxy_cidrs.py.
+    """
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_CIDRS", "*")
+
+
 def _request(headers=None, peer=None):
     r = MagicMock(spec=Request)
     r.headers = headers or {}
