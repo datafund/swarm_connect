@@ -26,7 +26,7 @@ from app.x402.dependency import require_x402_payment, settle_payment_if_offered
 from app.x402.middleware import X402Middleware
 from app.x402.ratelimit import reset_rate_limiter
 from app.x402.settlement import settle_payment
-from tests.test_x402_integration import _configure, create_valid_payment_header
+from tests.test_x402_integration import _configure, create_valid_payment_header, verify_as_signer
 
 PAYER = "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
 V2 = "eyJ4NDAyVmVyc2lvbiI6Mn0="  # base64 of {"x402Version":2}; never decoded here
@@ -71,7 +71,7 @@ async def chunk_upload(request: Request):
 
 def _facilitator():
     fac = MagicMock()
-    fac.verify = AsyncMock(return_value=VerifyResponse(isValid=True, payer=PAYER))
+    fac.verify = verify_as_signer()
     fac.settle = AsyncMock(return_value=SettleResponse(success=True, transaction="0x" + "ab" * 32,
                                                        network="base-sepolia", payer=PAYER))
     return fac

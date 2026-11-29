@@ -13,7 +13,7 @@ from app.x402.dependency import require_x402_payment
 from app.x402.middleware import X402Middleware
 from app.x402.ratelimit import reset_rate_limiter
 from app.x402.settlement import settle_payment
-from tests.test_x402_integration import _configure, create_valid_payment_header
+from tests.test_x402_integration import _configure, create_valid_payment_header, verify_as_signer
 
 TX = "0x" + "ef" * 32
 
@@ -36,7 +36,7 @@ async def no_settle_point():
 def _run(settle, path="/api/v1/stamps/"):
     reset_rate_limiter()
     fac = MagicMock()
-    fac.verify = AsyncMock(return_value=VerifyResponse(isValid=True, payer="0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"))
+    fac.verify = verify_as_signer()
     fac.settle = AsyncMock(side_effect=settle) if isinstance(settle, Exception) else AsyncMock(return_value=settle)
     app = FastAPI()
     router = APIRouter(dependencies=[Depends(require_x402_payment)])

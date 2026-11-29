@@ -8,7 +8,7 @@ with X-PAYMENT) or "none" (no payment header). The payment audit records
 """
 import json
 import logging
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -166,8 +166,8 @@ def test_refusal_log_lines_say_version_2(gw, caplog, headers):  # noqa: F811
 
 def _refused_after_unknown_at_verify(client, fac):
     from x402.types import VerifyResponse
-    fac.verify.return_value = VerifyResponse(isValid=False, invalidReason="invalid_nonce",
-                                             payer="0x" + "a1" * 20)
+    fac.verify = AsyncMock(return_value=VerifyResponse(isValid=False, invalidReason="invalid_nonce",
+                                                       payer="0x" + "a1" * 20))
     with patch("app.x402.settlement.outcome_unknown.state", return_value=(False, "before_work")):
         return client.post("/api/v1/stamps/", headers=X_PAYMENT)
 
@@ -273,7 +273,6 @@ def test_payload_cannot_claim_another_version(gw):  # noqa: F811
     counted or audited as a payment of either version (#601 counted it as 1).
     """
     client, fac, _, _ = gw
-    fac.verify.return_value.payer = "0x" + "e5" * 20
     paid1, paid2 = _payments("paid", "1"), _payments("paid", "2")
     settled1, settled2 = _settlements("settled", "1"), _settlements("settled", "2")
     start = len(_audit_events())

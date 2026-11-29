@@ -9,12 +9,17 @@ Here only the outside world is replaced:
   httpx2.MockTransport that records each request body;
 - Bee: the chain state, the funds check and the purchase call;
 - the price: the stamp purchase is priced at $0.02, the amount the recorded
-  @x402/evm payment signed for.
+  @x402/evm payment signed for;
+- the gateway's clock for the authorization window (#646,
+  app.x402.dependency._now): the recorded payment's signing time, its
+  validBefore minus the offer's maxTimeoutSeconds, so the recorded payment
+  is as fresh as when it was made, whatever today's date.
 
 It sends the recorded PAYMENT-SIGNATURE (tests/fixtures/x402_v2/
 ts_payment_signature.b64) byte for byte, twice, and prints one JSON line:
 the answers and the facilitator request bodies.
 """
+import base64
 import json
 import sys
 from pathlib import Path
@@ -24,6 +29,8 @@ import httpx2
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "x402_v2"
 SIGNATURE = (FIXTURES / "ts_payment_signature.b64").read_text().strip()
+_SIGNED = json.loads(base64.b64decode(SIGNATURE))
+SIGNED_AT = int(_SIGNED["payload"]["authorization"]["validBefore"]) - int(_SIGNED["accepted"]["maxTimeoutSeconds"])
 PAYER = "0x3FC695516C7E105E9c95f353cdaC3347045b4e1c"   # the fixture's throwaway signer
 TX = "0x" + "00" * 32
 BATCH = "f" * 64
@@ -43,7 +50,8 @@ def main() -> None:
     from app.x402.facilitator_client import FacilitatorClient
     client = FacilitatorClient({"url": "https://facilitator.example"},
                                transport=httpx2.MockTransport(handler))
-    with patch("app.x402.facilitator.get_facilitator_client", return_value=client), \
+    with patch("app.x402.dependency._now", return_value=SIGNED_AT), \
+         patch("app.x402.facilitator.get_facilitator_client", return_value=client), \
          patch("app.x402.dependency._get_facilitator_client", return_value=client), \
          patch("app.x402.dependency._calculate_price_for_request",
                new=AsyncMock(return_value={"price_usd": 0.02,

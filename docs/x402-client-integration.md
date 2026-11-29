@@ -144,6 +144,29 @@ quote's `amount`; its `max_amount_required` is the same value and is deprecated.
 `GET /health` lists the x402 versions the gateway accepts in `x402.versions`
 (`[1, 2]` on both hosted gateways).
 
+**Authorization lifetime (#646).** Sign the payment right before you send
+it, and set the EIP-3009 `validBefore` to the signing time plus the offer's
+`maxTimeoutSeconds` (300), and `validAfter` to a time before signing (or `0`).
+The x402 Python SDK 1.0.0 does exactly this (`validAfter` 60 s before
+signing), and so does the `@x402/evm` client, as read in its 2.17.0 source:
+`validAfter` `0` and `validBefore` signing time plus `maxTimeoutSeconds`
+(2.5.0 sets `validAfter` 600 s before signing). `validAfter` and
+`validBefore` must be JSON strings holding a uint256 in decimal (0 to
+2^256 − 1, at most 78 digits). In an x402 v1 `X-PAYMENT`, a value that is not
+a JSON string (a number, for example) makes the header unreadable: the
+existing `402` "Invalid X-PAYMENT header format". A string that is not such a
+decimal (hex, a sign, spaces, empty, too long or too large) is
+`400 PAYMENT_HEADER_INVALID` in both versions. Nothing is charged in either
+case. The gateway refuses, before any work and without
+charging, an authorization with less than **120 seconds** left before its
+`validBefore` (`402 PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON`) or one that is
+not valid yet (`402 PAYMENT_AUTHORIZATION_NOT_YET_VALID`). Both answers carry
+a fresh `accepts`: sign a new authorization for it, with the full lifetime,
+and check your clock. So a payment made with a shorter window than 120 s, or
+signed more than about 180 s before it reaches the gateway, is refused.
+The facilitator checks the window at verify as well; whether it also refuses
+an authorization close to expiry is not verified (hypothesis).
+
 **Before signing, check `network` and `asset`** against the chain you mean to
 pay on, and `payTo` if you know the gateway's address. A client signs whatever
 the 402 names: pointed at a mainnet gateway, a key you think of as testnet-only
@@ -650,7 +673,7 @@ What the gateway does with the key (payments with `X-PAYMENT` only; the free tie
 | The retry presents the same `X-PAYMENT` that paid for the original | `402`: sign a new payment. Only a new, unused authorization gets the stored result. Not when the original's settlement got no answer: that is the `409` `IDEMPOTENCY_KEY_SETTLEMENT_UNKNOWN` above |
 | The gateway cannot read or write its idempotency store (or its storage does not respond) | `503` `IDEMPOTENCY_UNAVAILABLE`. Not charged; retry later with the same key |
 
-Keys are scoped to the payer (the verified signer of `X-PAYMENT`), the method and the path, so another wallet's request with the same key is unaffected.
+Keys are scoped to the payer (the verified signer of `X-PAYMENT`), the method and the path, so another wallet's request with the same key is unaffected. The payer the facilitator reports at verify must be that signer, on every paid request with or without a key; if it is not, the request is refused with `402` "Payment verification failed: payer does not match the authorization." before anything is settled or run.
 
 What to know about the retry's payment:
 
@@ -699,6 +722,7 @@ If the gateway cannot read or write its record of these authorizations, every pa
 | "Insufficient balance" | Wallet lacks USDC | Fund wallet |
 | "Invalid signature" | Wrong private key or network | Check configuration |
 | "Payment verification failed" | Facilitator rejected | Check payment amount |
+| "Payment verification failed: payer does not match the authorization." | The facilitator verified the payment for a different wallet than the one that signed it. Checked on every paid request, with or without an `Idempotency-Key`. This request was not settled or charged. (A retry of an authorization whose earlier settlement got no answer gets `409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN` instead, since that earlier attempt may have been charged.) | Your payment is not at fault: retry later; if it repeats, report it to the gateway's support contact |
 | 409 `IDEMPOTENCY_KEY_IN_PROGRESS` | Retry of a paid request still running | Retry with the same key after `Retry-After` |
 | 409 `IDEMPOTENCY_KEY_SETTLEMENT_UNKNOWN` | The first payment's settlement returned no answer | This key cannot complete: it keeps answering `409` for 24 h. Check the nonce as in [Payment settlement errors](#payment-settlement-errors), then pay with a new key |
 | 409 `IDEMPOTENCY_KEY_DELIVERED_NOT_STORED` | The first request succeeded; its response was too large to replay | Look up the result; do not pay again |
