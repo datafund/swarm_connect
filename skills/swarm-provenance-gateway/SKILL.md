@@ -42,7 +42,7 @@ from eth_account.messages import encode_defunct
 gw, ref = sys.argv[1], sys.argv[2]
 doc = json.load(urllib.request.urlopen(f"{gw}/api/v1/data/{ref}"))
 notary = json.load(urllib.request.urlopen(f"{gw}/api/v1/notary/info"))
-sig = next(s for s in doc["signatures"] if s.get("type") == "notary")
+sig = [s for s in doc["signatures"] if s.get("type") == "notary"][-1]  # the most recent
 canonical = json.dumps(doc["data"], sort_keys=True, separators=(",", ":")).encode("utf-8")
 signature = sig["signature"] if sig["signature"].startswith("0x") else "0x" + sig["signature"]
 recovered = Account.recover_message(
@@ -56,7 +56,7 @@ print(json.dumps({
 EOF
 ```
 
-A verified receipt prints `"hash_ok": true`, `"signature_ok": true` and `"signer_is_current_notary": true`, with the signing time in `timestamp`. A `false` in `hash_ok` means the `data` field changed after signing. If only `signer_is_current_notary` is `false`, the document may predate a notary key rotation: `GET /api/v1/notary/info` returns only the current `address`, so compare `signer` with the previous notary addresses the operator publishes. See [Verifying signatures](../../docs/notary-guide.md#verifying-signatures).
+The script checks the last notary signature in the array, as the gateway's own verifier does. A verified receipt prints `"hash_ok": true`, `"signature_ok": true` and `"signer_is_current_notary": true`, with the signing time in `timestamp`. A `false` in `hash_ok` means the `data` field changed after signing. If only `signer_is_current_notary` is `false`, the document may predate a notary key rotation: `GET /api/v1/notary/info` returns only the current `address`, so compare `signer` with the previous notary addresses the operator publishes. See [Verifying signatures](../../docs/notary-guide.md#verifying-signatures).
 
 ## Check prices without paying
 
@@ -115,7 +115,7 @@ What you do with a 402:
 
 1. Compare the price (`maxAmountRequired`, USDC smallest units) with your cap. Above the cap, stop. Below it, still get the user's approval of the amount.
 2. Check that `network` and `asset` are the chain you mean to pay on. A key you think of as testnet-only pays real USDC when a mainnet gateway asks.
-3. Sign an EIP-3009 USDC authorization for exactly that offer, with an x402 client library, right before you send it. From the release after the current `main` branch (production runs `main`), the gateway refuses an authorization with less than 120 seconds left (`402 PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON`, not charged).
+3. Sign an EIP-3009 USDC authorization for exactly that offer, with an x402 client library, right before you send it. Make sure it has at least 120 seconds of validity left when it reaches the gateway. Newer gateways (the release after the current `main` branch) refuse a shorter one with `402 PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON` (not charged).
 4. Retry the same request with the payment in `X-PAYMENT` (v1) or `PAYMENT-SIGNATURE` (v2). Never send both: that is `400 PAYMENT_HEADER_CONFLICT`. Sign a new payment for each new request. Resend the same payment header only when the gateway's error message tells you to (for example `503 PAYMENT_STATE_UNAVAILABLE`, or `502 PAYMENT_SETTLEMENT_UNAVAILABLE` without an `Idempotency-Key`), and never send the same header in parallel.
 5. A paid success carries `X-Payment-Mode: paid`, `X-Payment-Transaction` and the receipt in `X-PAYMENT-RESPONSE` (v1) or `PAYMENT-RESPONSE` (v2).
 
@@ -123,11 +123,17 @@ The client libraries and runnable samples are in the [x402 client integration gu
 
 Send an `Idempotency-Key` (a UUID per operation) on every paid POST. After a timeout, retry with the same key, the same request and a newly signed payment. A paid stamp purchase can take more than a minute, so set client timeouts of about 180 seconds. A **202** with `code` `PURCHASE_PENDING` means the payment was collected and the batch is still on its way. Do not pay again: list `GET /api/v1/stamps/?wallet=<your address>` and look for its `label`, or retry with the same key.
 
-`502 PAYMENT_SETTLEMENT_UNAVAILABLE` and `502 PAYMENT_SETTLEMENT_UNKNOWN` mean you may have been charged. Do not sign a new payment yet. First check the authorization's nonce (`detail.nonce`) on-chain. If it was used, the payment was collected: report it, and do not pay again. If it was not used, pay again with a **new** `Idempotency-Key` and a newly signed payment. The old key cannot complete: every retry with it gets `409` (not charged), and it stays taken for 24 hours. The guide lists every case.
+`502 PAYMENT_SETTLEMENT_UNAVAILABLE` and `502 PAYMENT_SETTLEMENT_UNKNOWN` mean you may have been charged. Do not sign a new payment from such a response. Do this instead:
+
+1. Check on-chain whether the authorization's nonce (`detail.nonce`) was used, for example with the USDC contract's `authorizationState(payer, nonce)`.
+2. If it was used, the payment was collected. Do not pay again. Report it, with the nonce, to the gateway's support contact: `support_contact` on `GET /` on newer gateways (the release after the current `main` branch), otherwise the feedback contact in the [README](../../README.md).
+3. If it was not used, the facilitator can still submit it. Wait until its `validBefore` has passed (at most `maxTimeoutSeconds` after you signed it), or cancel it on-chain with EIP-3009 `cancelAuthorization`. Only then pay again, with a **new** `Idempotency-Key` and a newly signed payment. The old key cannot complete: every retry with it gets `409` (not charged), and it stays taken for 24 hours.
+
+Apply the same three steps whenever the outcome of a payment is unknown: a `409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN` or `409 IDEMPOTENCY_KEY_SETTLEMENT_UNKNOWN`, a `500` without a JSON `code` to a paid request, a request that was cut off without an answer and that you cannot retry with the same `Idempotency-Key`, and a `402` saying the authorization was already used. The guide lists every case.
 
 ## Upload to your own stamp with an owner proof
 
-A stamp bought with an x402 payment belongs to the paying wallet (`accessMode` `"owned"`). Only that wallet may upload to it. Either pay for each upload from that wallet, or send an owner proof with the free tier:
+You need Python 3 and `pip install eth-account requests`. A stamp bought with an x402 payment belongs to the paying wallet (`accessMode` `"owned"`). Only that wallet may upload to it. Either pay for each upload from that wallet, or send an owner proof with the free tier:
 
 - `X-Owner-Timestamp`: the current unix time in seconds. It must be within 5 minutes of the gateway's clock.
 - `X-Owner-Signature`: an EIP-191 `personal_sign`, with the private key of the wallet that paid for the stamp, of the text `swarm-connect-owner-upload:<stamp_id in lowercase>:<timestamp>`.
@@ -146,7 +152,11 @@ r = requests.post(
     f"https://provenance-gateway.datafund.io/api/v1/data/?stamp_id={stamp_id}&sign=notary",
     headers={"X-Payment-Mode": "free", "X-Owner-Timestamp": str(ts), "X-Owner-Signature": signature},
     files={"file": ("receipt.json", open("receipt.json", "rb"))})
+r.raise_for_status()
+print(r.json()["reference"])
 ```
+
+Success returns `reference`, `message` and `expires_at`.
 
 - Each proof buys one upload. Sign a new one for every upload, and after a gateway restart.
 - The proof is a bearer credential for one upload to that stamp. Send it only over HTTPS. Do not log or share it.
