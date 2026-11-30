@@ -234,6 +234,33 @@ def test_paid_extend_tops_up_the_amount_that_was_priced(x402_on):
     assert extend.await_args.kwargs["amount"] == priced_amount
 
 
+def test_paid_extend_recalculates_when_the_priced_depth_no_longer_matches(x402_on):
+    """The priced amount is only for the batch and depth it was priced at: a
+    depth that changed before the handler's lookup gets the amount recalculated."""
+    from app.api.endpoints import stamps
+    from app.services.stamp_ownership import stamp_ownership_manager
+    stamp_ownership_manager.register_stamp(batch_id=BATCH, owner=ALICE, mode="paid", source="direct_purchase")
+    f = _facilitator()
+    extend = AsyncMock(return_value=BATCH)
+    listings = iter([[{"batchID": BATCH, "depth": 20}], [{"batchID": BATCH, "depth": 21}]])
+    recalculated = swarm_api.calculate_stamp_amount(48, 48000, minimum_validity_blocks=17280)
+    assert recalculated != swarm_api.calculate_stamp_amount(48, 24000, minimum_validity_blocks=17280)
+    offer = {"scheme": "exact", "network": "base-sepolia", "payTo": PAY_TO, "maxAmountRequired": "1"}
+    auth = authorization(offer, payer=ALICE, nonce="0x" + secrets.token_hex(32))
+    with patch("app.x402.dependency._get_facilitator_client", return_value=f), \
+         patch("app.services.swarm_api.get_all_stamps_processed",
+               new=AsyncMock(side_effect=lambda *a, **kw: next(listings))), \
+         patch("app.services.swarm_api.get_chainstate", new=_moving_chain_price()), \
+         patch("app.services.swarm_api.check_sufficient_funds", new=AsyncMock(return_value=FUNDS_OK)), \
+         patch("app.services.swarm_api.extend_postage_stamp", new=extend), \
+         patch("app.api.endpoints.stamps.get_batch_expiry", new=AsyncMock(return_value=None)):
+        r = TestClient(_gateway(f, stamps.router, "/api/v1/stamps")).patch(
+            f"/api/v1/stamps/{BATCH}/extend", json={"duration_hours": 48},
+            headers=header_for(1, v1_payload(offer, auth)))
+    assert r.status_code == 200, r.text
+    assert extend.await_args.kwargs["amount"] == recalculated
+
+
 # --- micro-unit conversion ---------------------------------------------------
 
 
