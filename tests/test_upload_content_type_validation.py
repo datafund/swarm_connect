@@ -15,7 +15,8 @@ from app.main import app
 VALID_STAMP_ID = "a" * 64
 
 
-@pytest.mark.parametrize("value", ["text/plain%0D%0AX-Extra:%201", "text/plain%00", "text/plain%0A"])
+@pytest.mark.parametrize("value", ["text/plain%0D%0AX-Extra:%201", "text/plain%00", "text/plain%0A",
+                                   "", "text/plain%09", "text/pl%C3%A4in", "text/plain%7F"])
 def test_control_characters_are_refused_before_any_bee_call(value):
     upload = AsyncMock(return_value="b" * 64)
     diagnose = AsyncMock(return_value=None)
@@ -41,3 +42,11 @@ def test_ordinary_media_types_are_accepted(value):
         )
     assert r.status_code == 200, r.text
     assert upload.await_args.kwargs["content_type"] == value
+
+
+def test_the_rule_is_in_the_openapi_description():
+    params = app.openapi()["paths"]["/api/v1/data/"]["post"]["parameters"]
+    content_type = next(p for p in params if p["name"] == "content_type")
+    description = content_type["description"]
+    assert "printable ascii" in description.lower() and "not empty" in description
+    assert "422" in description

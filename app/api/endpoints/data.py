@@ -425,7 +425,12 @@ async def upload_data(
     request: Request,
     stamp_id: str = Query(..., pattern=r"^[a-fA-F0-9]{64}$"),
     # Sent to Bee as a header, so printable ASCII and spaces only.
-    content_type: str = Query("application/json", pattern=r"^[ -~]+$"),
+    content_type: str = Query(
+        "application/json", pattern=r"^[ -~]+$",
+        description="Media type stored with the data. Printable ASCII characters and "
+                    "spaces only, and not empty: a value with a control character, a tab "
+                    "or a non-ASCII character is refused with 422 VALIDATION_ERROR.",
+    ),
     validate_stamp: bool = False,
     deferred: bool = False,
     include_timing: bool = False,
@@ -463,7 +468,8 @@ async def upload_data(
     **Requirements**:
     - Upload as **multipart/form-data** with a `file` field
     - Valid `stamp_id` query parameter required
-    - Optional `content_type` parameter (defaults to application/json)
+    - Optional `content_type` parameter (defaults to application/json): printable ASCII
+      and spaces only, not empty; a control character, a tab or a non-ASCII character gets 422
     - Optional `validate_stamp` parameter (defaults to false)
     - Optional `deferred` parameter (defaults to false)
     - Optional `include_timing` parameter (defaults to false)
