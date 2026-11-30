@@ -204,6 +204,62 @@ def test_request_whose_key_was_claimed_by_a_retry_does_not_settle(fac, monkeypat
     assert not left() and not outcome_unknown.in_flight(key) and not outcome_unknown.contains(key)
 
 
+def test_unsettled_handler_whose_key_was_claimed_by_a_retry_is_not_settled_after_its_work(fac, monkeypatch):
+    """The same lapse on the middleware's settlement after the work (a 2xx whose
+    handler did not call settle_payment): the first answer is withheld, unpaid,
+    and only the retry is settled."""
+    from app.x402.settlement import payment_state_unavailable_detail
+    gate = asyncio.Event()
+    router = APIRouter()
+    done = []
+
+    @router.post("/", status_code=201)
+    async def work(request: Request, body: dict):
+        await gate.wait()
+        done.append(secrets.token_hex(32))
+        return {"batchID": done[-1]}
+
+    app = _gateway(fac, router, "/api/v1/stamps")
+    eid = entry_id(ALICE, "POST", PATH, "k1")
+    real_time = idem.time.time
+    first_auth = []
+
+    async def run():
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://t") as c:
+            h = lambda: {"X-PAYMENT": pay(), "Idempotency-Key": "k1"}
+            first_headers = h()
+            first_auth.append(authorization_key(decode_payment_header(first_headers["X-PAYMENT"])))
+            first = asyncio.create_task(c.post(PATH, json={"depth": 17}, headers=first_headers))
+            while eid not in idempotency_store._pending:
+                await asyncio.sleep(0.01)
+            first_token = idempotency_store._pending[eid][2]
+            assert replay_guard.is_reserved(first_auth[0])     # the key below is the one in use
+            monkeypatch.setattr(idem.time, "time", lambda: real_time() + idem.IN_FLIGHT_TIMEOUT_SECONDS + 1)
+            second = asyncio.create_task(c.post(PATH, json={"depth": 17}, headers=h()))
+            while idempotency_store._pending.get(eid, (None, None, first_token))[2] == first_token:
+                await asyncio.sleep(0.01)
+            gate.set()
+            return await first, await second
+
+    first, second = asyncio.run(run())
+    assert first.status_code == 503 and second.status_code == 201, (first.text, second.text)
+    assert _code(first) == "PAYMENT_STATE_UNAVAILABLE"
+    assert first.json()["detail"] == payment_state_unavailable_detail(work_ran=True)
+    assert fac.settle.await_count == 1 and len(done) == 2
+    key = first_auth[0]
+    assert key is not None and not replay_guard.is_reserved(key)
+    kid = settlement._key_id(key)
+
+    def left():
+        return kid in outcome_unknown._entries or kid in outcome_unknown._unasked
+
+    for _ in range(200):
+        if not left():
+            break
+        time.sleep(0.01)
+    assert not left() and not outcome_unknown.in_flight(key) and not outcome_unknown.contains(key)
+
+
 def test_final_result_reported_while_the_request_was_open_survives_its_failure(fac):
     async def report_then_fail(request, body):
         idem.resolve_idempotent_result(request.state.x402_idempotency_id, 201, FINAL)
