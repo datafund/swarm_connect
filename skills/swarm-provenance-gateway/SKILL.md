@@ -60,7 +60,7 @@ A verified receipt prints `"hash_ok": true`, `"signature_ok": true` and `"signer
 
 ## Check prices without paying
 
-`GET /api/v1/pricing` is free and never returns 402. It returns `x402_enabled`, `currency`, `network`, `asset`, `pay_to`, `min_price_usd`, `free_tier` and `quotes`.
+`GET /api/v1/pricing` is free and never returns 402. When `x402_enabled` is `true`, it returns `x402_enabled`, `currency`, `network`, `asset`, `pay_to`, `min_price_usd`, `free_tier` and `quotes`. When it is `false`, nothing is charged and the response has only `x402_enabled` and an empty `quotes`.
 
 ```bash
 curl -s "https://provenance-gateway.datafund.io/api/v1/pricing?size=small&duration_hours=25&upload_bytes=4096&redundancy=2"
@@ -81,7 +81,7 @@ curl -s -X POST "$GW/api/v1/stamps/" -H "X-Payment-Mode: free" \
 ```
 
 - The body takes `size` (`small`, `medium` or `large`) or `depth` (16 to 32), and `duration_hours` (at least 24, default 25). An optional `label` (up to 100 characters) appears in public stamp listings, so put nothing identifying in it.
-- Success is **201** with `batchID`, `message` and `expires_at`. Treat any 2xx as success.
+- Success is **201** with `batchID`, `message` and `expires_at`. A paid purchase can also answer **202** `PURCHASE_PENDING`, without a `batchID` (see [Handle a 402](#handle-a-402-x402)). Never treat a 2xx as a failure.
 - A new stamp is not usable at once. Poll `GET /api/v1/stamps/{batchID}` until `usable` is `true`.
 
 Upload as `multipart/form-data` with the content in a field named `file`:
@@ -107,7 +107,7 @@ Downloads are always free and need no headers. `GET /api/v1/data/{reference}/jso
 
 A paid route without a payment header and without `X-Payment-Mode: free` answers **402**. The x402 v1 body is at the top level (and a copy under `detail`):
 
-- `x402Version` (`1`), `error`, `accepts`, and `freeTier` when the gateway has the free tier on.
+- `x402Version` (`1`), `error`, `accepts`, and `freeTier` when the gateway has the free tier on. `freeTier.requestsRemaining` tells you whether a free-tier request would be accepted now; at `0`, a request with `X-Payment-Mode: free` gets `429`.
 - Each `accepts` entry has `scheme` (`exact`), `network`, `maxAmountRequired`, `resource`, `description`, `payTo`, `maxTimeoutSeconds` (300), `asset` and `extra` (the EIP-712 domain `name` and `version` of the USDC contract).
 - When the gateway accepts x402 v2, the 402 also has a `PAYMENT-REQUIRED` header: base64 JSON of the v2 offer, with a CAIP-2 `network` (for example `eip155:8453`) and `amount`. `GET /health` lists the accepted versions in `x402.versions`.
 
@@ -116,12 +116,14 @@ What you do with a 402:
 1. Compare the price (`maxAmountRequired`, USDC smallest units) with your cap. Above the cap, stop. Below it, still get the user's approval of the amount.
 2. Check that `network` and `asset` are the chain you mean to pay on. A key you think of as testnet-only pays real USDC when a mainnet gateway asks.
 3. Sign an EIP-3009 USDC authorization for exactly that offer, with an x402 client library, right before you send it. From the release after the current `main` branch (production runs `main`), the gateway refuses an authorization with less than 120 seconds left (`402 PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON`, not charged).
-4. Retry the same request with the payment in `X-PAYMENT` (v1) or `PAYMENT-SIGNATURE` (v2). Never send both: that is `400 PAYMENT_HEADER_CONFLICT`. Never reuse a payment header.
+4. Retry the same request with the payment in `X-PAYMENT` (v1) or `PAYMENT-SIGNATURE` (v2). Never send both: that is `400 PAYMENT_HEADER_CONFLICT`. Sign a new payment for each new request. Resend the same payment header only when the gateway's error message tells you to (for example `503 PAYMENT_STATE_UNAVAILABLE`, or `502 PAYMENT_SETTLEMENT_UNAVAILABLE` without an `Idempotency-Key`), and never send the same header in parallel.
 5. A paid success carries `X-Payment-Mode: paid`, `X-Payment-Transaction` and the receipt in `X-PAYMENT-RESPONSE` (v1) or `PAYMENT-RESPONSE` (v2).
 
 The client libraries and runnable samples are in the [x402 client integration guide](../../docs/x402-client-integration.md) and [`docs/samples/`](../../docs/samples/). The Python sample caps each payment with `--max-usd` (default 0.10) and the run with `--max-total-usd` (default 0.25), reads the key from `X402_PRIVATE_KEY` and signs only for USDC on `--network` (default `base-sepolia`).
 
-Send an `Idempotency-Key` (a UUID per operation) on every paid POST, and keep the same key when you retry. A paid stamp purchase can take more than a minute, so set client timeouts of about 180 seconds. A **202** with `code` `PURCHASE_PENDING` means the payment was collected and the batch is still on its way: do not pay again. Errors such as `PAYMENT_SETTLEMENT_UNAVAILABLE` and `PAYMENT_SETTLEMENT_UNKNOWN` mean you may have been charged: do not sign a new payment until you have checked the authorization's nonce. The guide lists every case.
+Send an `Idempotency-Key` (a UUID per operation) on every paid POST. After a timeout, retry with the same key, the same request and a newly signed payment. A paid stamp purchase can take more than a minute, so set client timeouts of about 180 seconds. A **202** with `code` `PURCHASE_PENDING` means the payment was collected and the batch is still on its way. Do not pay again: list `GET /api/v1/stamps/?wallet=<your address>` and look for its `label`, or retry with the same key.
+
+`502 PAYMENT_SETTLEMENT_UNAVAILABLE` and `502 PAYMENT_SETTLEMENT_UNKNOWN` mean you may have been charged. Do not sign a new payment yet. First check the authorization's nonce (`detail.nonce`) on-chain. If it was used, the payment was collected: report it, and do not pay again. If it was not used, pay again with a **new** `Idempotency-Key` and a newly signed payment. The old key cannot complete: every retry with it gets `409` (not charged), and it stays taken for 24 hours. The guide lists every case.
 
 ## Upload to your own stamp with an owner proof
 

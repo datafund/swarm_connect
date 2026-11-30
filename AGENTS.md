@@ -16,12 +16,12 @@ Safe defaults:
 
 ## Working on this repository
 
-Run the test suite (Python 3.12, as in CI) before you propose a change. It is hermetic: no live gateway is contacted.
+Run the tests as CI does (Python 3.12) before you propose a change. They are hermetic: no live gateway is contacted.
 
 ```bash
-pip install --no-deps --require-hashes -r requirements.lock -r requirements-dev.lock
-cp .env.example .env
-SWARM_BEE_API_URL=http://localhost:1 python -m pytest tests/ -q
+python -m pip install --no-deps --require-hashes -r requirements.lock -r requirements-dev.lock
+python -m pip check
+SWARM_BEE_API_URL=http://localhost:1 python -m pytest -q
 ```
 
-Branch from `dev` and open pull requests to `dev`. For everything else (architecture, configuration, deployment and conventions), read [CLAUDE.md](CLAUDE.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+For setup, branches, architecture and conventions, read [CLAUDE.md](CLAUDE.md).
