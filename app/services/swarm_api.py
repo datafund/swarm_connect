@@ -42,6 +42,14 @@ def coerce_int(value, default: int = 0) -> int:
         return default
 
 
+class BeeResponseError(ValueError):
+    """Bee answered 2xx with a body of an unexpected shape.
+
+    A failed read of Bee, not a fault in the caller's request. It is a
+    ValueError so that existing `except ValueError` handlers still catch it.
+    """
+
+
 def _record_bee_error(endpoint: str):
     """Increment Bee API error counter for the given endpoint.
 
@@ -63,10 +71,10 @@ async def get_all_stamps() -> List[Dict[str, Any]]:
 
     Returns:
         A list of dictionaries, each representing a stamp batch.
-        Returns an empty list if the request fails or no stamps are found.
 
     Raises:
         httpx2.HTTPError: If the HTTP request to the Swarm API fails.
+        BeeResponseError: If the body is not JSON, or not a list or {"batches": [...]}.
     """
     api_url = urljoin(str(settings.SWARM_BEE_API_URL), "batches")
     try:
@@ -74,22 +82,22 @@ async def get_all_stamps() -> List[Dict[str, Any]]:
         response = await client.get(api_url, timeout=10)
         response.raise_for_status()
 
-        data = response.json()
-        if isinstance(data, dict) and "batches" in data:
-            # Handle potential API structure variations, ensure it's a list
-            batches = data.get("batches")
-            if isinstance(batches, list):
-                 return batches
-            else:
-                logger.warning(f"Swarm API response 'batches' field is not a list: {type(batches)}")
-                return []
-        elif isinstance(data, list):
-             # Handle case where API directly returns a list
-             return data
-        else:
-             logger.warning(f"Unexpected data structure from Swarm API: {type(data)}")
-             return []
+        try:
+            data = response.json()
+        except ValueError as e:
+            raise BeeResponseError("Swarm API /batches response is not JSON") from e
+        # A body of any other shape is a failed read, not an empty node: read
+        # as [], it told the pool every batch it holds had gone.
+        if isinstance(data, dict) and isinstance(data.get("batches"), list):
+            return data["batches"]
+        if isinstance(data, list):
+            return data
+        raise BeeResponseError(f"Unexpected /batches response shape from Swarm API: {type(data).__name__}")
 
+    except BeeResponseError as e:
+        _record_bee_error("batches")
+        logger.error(f"Error fetching stamps from Swarm API ({api_url}): {exc_text(e)}")
+        raise
 
     except httpx2.HTTPError as e:
         _record_bee_error("batches")
@@ -573,6 +581,7 @@ async def get_all_stamps_processed() -> List[Dict[str, Any]]:
 
     Raises:
         httpx2.HTTPError: If the HTTP request to the Swarm API fails.
+        BeeResponseError: If the /batches body is not JSON, or not a list or {"batches": [...]}.
     """
     # Get stamps data from both endpoints in parallel
     global_stamps, local_stamps = await asyncio.gather(
