@@ -74,7 +74,7 @@ async def get_all_stamps() -> List[Dict[str, Any]]:
 
     Raises:
         httpx2.HTTPError: If the HTTP request to the Swarm API fails.
-        BeeResponseError: If the body is not a list or {"batches": [...]}.
+        BeeResponseError: If the body is not JSON, or not a list or {"batches": [...]}.
     """
     api_url = urljoin(str(settings.SWARM_BEE_API_URL), "batches")
     try:
@@ -82,7 +82,10 @@ async def get_all_stamps() -> List[Dict[str, Any]]:
         response = await client.get(api_url, timeout=10)
         response.raise_for_status()
 
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as e:
+            raise BeeResponseError("Swarm API /batches response is not JSON") from e
         # A body of any other shape is a failed read, not an empty node: read
         # as [], it told the pool every batch it holds had gone.
         if isinstance(data, dict) and isinstance(data.get("batches"), list):

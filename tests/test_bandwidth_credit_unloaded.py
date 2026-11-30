@@ -69,3 +69,22 @@ def test_ledger_is_loaded_at_startup_with_chunk_upload_off(tmp_path, monkeypatch
             assert mgr.resolve_token("tok-bob") == BOB
     finally:
         mgr.__dict__.update(saved)
+
+
+def test_startup_stops_on_an_unreadable_ledger_with_chunk_upload_off(tmp_path, monkeypatch):
+    from app.main import app
+    from app.services.bandwidth_credit import bandwidth_credit_manager as mgr
+    path = tmp_path / "bandwidth_credit.json"
+    path.write_text("not json")
+    monkeypatch.setattr(settings, "BANDWIDTH_CREDIT_STATE_FILE", str(path))
+    monkeypatch.setattr(settings, "CHUNK_UPLOAD_ENABLED", False)
+    monkeypatch.setattr(settings, "STAMP_POOL_ENABLED", False)
+    monkeypatch.setattr(settings, "METRICS_ENABLED", False)
+    saved = dict(vars(mgr))
+    try:
+        with pytest.raises(StateLoadError):
+            with TestClient(app):
+                pass
+    finally:
+        mgr.__dict__.update(saved)
+    assert path.read_text() == "not json"

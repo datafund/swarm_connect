@@ -43,6 +43,10 @@ class FakeNode:
             shape = self.batches_shape
             if shape == "ok":
                 return httpx2.Response(200, json={"batches": [self._global(b) for b in self.held]})
+            if shape == "extra":
+                return httpx2.Response(200, json={"batches": [self._global(b) for b in self.held], "other": 1})
+            if shape == "notjson":
+                return httpx2.Response(200, content=b"not json")
             if shape == "null":
                 return httpx2.Response(200, json={"batches": None})
             if shape == "message":
@@ -122,8 +126,20 @@ def test_a_well_formed_listing_keeps_both_batches(start):
     assert set(mgr._pool) == {A, B} and bought == [] and results["stamps_purchased"] == 0
 
 
+def test_a_listing_with_extra_top_level_keys_syncs_and_is_not_an_error(start):
+    from app.services.metrics import bee_api_errors_total
+
+    counter = bee_api_errors_total.labels(endpoint="batches")
+    before = counter._value.get()
+    mgr, bought, state_file = start("extra")
+    results = asyncio.run(mgr.check_and_replenish())
+    assert results.get("skipped") is not True and mgr._last_sync_ok is True
+    assert set(mgr._pool) == {A, B} and bought == [] and results["stamps_purchased"] == 0
+    assert counter._value.get() - before == 0
+
+
 @pytest.mark.parametrize("restart", [False, True], ids=["running", "after_restart"])
-@pytest.mark.parametrize("shape", ["null", "message", "text", "503"])
+@pytest.mark.parametrize("shape", ["null", "message", "text", "notjson", "503"])
 def test_unexpected_listing_shape_pauses_the_pool_like_an_error(start, shape, restart):
     mgr, bought, state_file = start(shape, restart=restart)
     results = asyncio.run(mgr.check_and_replenish())
@@ -152,6 +168,13 @@ def _upload_with_validation(monkeypatch, shape):
 def test_upload_with_validation_answers_502_for_an_unexpected_listing(monkeypatch):
     # A Bee fault, not the caller's request: the same answer as an HTTP error from Bee.
     response, counted = _upload_with_validation(monkeypatch, "null")
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Failed to upload data to Swarm. The Bee node may be unavailable."
+    assert counted == 1
+
+
+def test_upload_with_validation_answers_502_for_a_listing_that_is_not_json(monkeypatch):
+    response, counted = _upload_with_validation(monkeypatch, "notjson")
     assert response.status_code == 502
     assert response.json()["detail"] == "Failed to upload data to Swarm. The Bee node may be unavailable."
     assert counted == 1
