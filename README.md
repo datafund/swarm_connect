@@ -18,6 +18,8 @@ A FastAPI service for Swarm network access with x402 payments, notary signing, a
 | Free tier | `X-Payment-Mode: free`, 3 requests/min | same |
 | Notes | | stores on the real Swarm network; for integration testing only |
 
+For AI agents: see the [gateway skill](skills/swarm-provenance-gateway/SKILL.md) and [AGENTS.md](AGENTS.md).
+
 > ⚠️ **DATA PERSISTENCE WARNING**
 > Storage on Swarm is **rented storage** with limited time periods. The default configuration uses very short rental periods (approximately **1 day**). **Do not expect uploaded data to persist longer than the rental period.** Data will become unavailable when the postage stamp expires.
 >
