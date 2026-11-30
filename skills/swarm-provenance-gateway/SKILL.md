@@ -115,7 +115,7 @@ What you do with a 402:
 
 1. Compare the price (`maxAmountRequired`, USDC smallest units) with your cap. Above the cap, stop. Below it, still get the user's approval of the amount.
 2. Check that `network` and `asset` are the chain you mean to pay on. A key you think of as testnet-only pays real USDC when a mainnet gateway asks.
-3. Sign an EIP-3009 USDC authorization for exactly that offer, with an x402 client library, right before you send it. Make sure it has at least 120 seconds of validity left when it reaches the gateway. Newer gateways (the release after the current `main` branch) refuse a shorter one with `402 PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON` (not charged).
+3. Sign an EIP-3009 USDC authorization for exactly that offer, with an x402 client library, right before you send it. Leave at least 120 seconds of validity when it reaches the gateway. Gateways that enforce this answer a shorter one with `402 PAYMENT_AUTHORIZATION_EXPIRES_TOO_SOON` (not charged).
 4. Retry the same request with the payment in `X-PAYMENT` (v1) or `PAYMENT-SIGNATURE` (v2). Never send both: that is `400 PAYMENT_HEADER_CONFLICT`. Sign a new payment for each new request. Resend the same payment header only when the gateway's error message tells you to (for example `503 PAYMENT_STATE_UNAVAILABLE`, or `502 PAYMENT_SETTLEMENT_UNAVAILABLE` without an `Idempotency-Key`), and never send the same header in parallel.
 5. A paid success carries `X-Payment-Mode: paid`, `X-Payment-Transaction` and the receipt in `X-PAYMENT-RESPONSE` (v1) or `PAYMENT-RESPONSE` (v2).
 
@@ -126,7 +126,7 @@ Send an `Idempotency-Key` (a UUID per operation) on every paid POST. After a tim
 `502 PAYMENT_SETTLEMENT_UNAVAILABLE` and `502 PAYMENT_SETTLEMENT_UNKNOWN` mean you may have been charged. Do not sign a new payment from such a response. Do this instead:
 
 1. Check on-chain whether the authorization's nonce (`detail.nonce`) was used, for example with the USDC contract's `authorizationState(payer, nonce)`.
-2. If it was used, the payment was collected. Do not pay again. Report it, with the nonce, to the gateway's support contact: `support_contact` on `GET /` on newer gateways (the release after the current `main` branch), otherwise the feedback contact in the [README](../../README.md).
+2. If it was used, the payment was collected. Do not pay again. Report it, with the nonce, to the gateway's support contact: the `support_contact` field on gateways whose `GET /` answer has one; otherwise the feedback contact in the [README](../../README.md).
 3. If it was not used, the facilitator can still submit it. Wait until its `validBefore` has passed (at most `maxTimeoutSeconds` after you signed it), or cancel it on-chain with EIP-3009 `cancelAuthorization`. Only then pay again, with a **new** `Idempotency-Key` and a newly signed payment. The old key cannot complete: every retry with it gets `409` (not charged), and it stays taken for 24 hours.
 
 Apply the same three steps whenever the outcome of a payment is unknown: a `409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN` or `409 IDEMPOTENCY_KEY_SETTLEMENT_UNKNOWN`, a `500` without a JSON `code` to a paid request, a request that was cut off without an answer and that you cannot retry with the same `Idempotency-Key`, and a `402` saying the authorization was already used. The guide lists every case.
