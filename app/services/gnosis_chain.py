@@ -142,7 +142,7 @@ class TransactionPending(Exception):
     """
 
     def __init__(self, tx_hash: str, batch_id: str, owner: str):
-        super().__init__(f"transaction {tx_hash} not confirmed in time")
+        super().__init__(f"transaction {tx_hash} not confirmed")
         self.tx_hash = tx_hash
         self.batch_id = batch_id
         self.owner = owner
