@@ -457,3 +457,17 @@ def test_receipt_timeout_on_approve_is_a_plain_failure():
         with pytest.raises(GnosisChainError, match="approve"):
             c._create_batch_sync(OWNER, 1000, 17, 16, False, NONCE)
     contract.functions.createBatch.assert_not_called()
+
+
+def test_rpc_error_on_approve_receipt_is_a_plain_failure():
+    """Any error while waiting for the approve receipt, not only a timeout, is a failure.
+
+    approve moves no BZZ and createBatch is never sent, so nothing is pending.
+    """
+    c = GnosisChainClient(rpc_url="x", private_key=KEY, chain_id=100)
+    w3, acct, contract = _fakes(allowance=0)
+    w3.eth.wait_for_transaction_receipt.side_effect = ConnectionError("RPC endpoint closed the connection")
+    with patch.object(GnosisChainClient, "_connect", return_value=(w3, acct)):
+        with pytest.raises(GnosisChainError, match="approve .* not confirmed$"):
+            c._create_batch_sync(OWNER, 1000, 17, 16, False, NONCE)
+    contract.functions.createBatch.assert_not_called()
