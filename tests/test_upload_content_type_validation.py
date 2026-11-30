@@ -17,7 +17,8 @@ VALID_STAMP_ID = "a" * 64
 
 @pytest.mark.parametrize("value", ["text/plain%0D%0AX-Extra:%201", "text/plain%00", "text/plain%0A",
                                    "", "text/plain%09", "text/pl%C3%A4in", "text/plain%7F",
-                                   "%20", "%20%20%20", "%20text/plain"])
+                                   "%20", "%20%20%20", "%20text/plain",
+                                   "text/plain%20", "text/plain%20%20"])
 def test_control_characters_are_refused_before_any_bee_call(value):
     upload = AsyncMock(return_value="b" * 64)
     diagnose = AsyncMock(return_value=None)
@@ -32,7 +33,8 @@ def test_control_characters_are_refused_before_any_bee_call(value):
     diagnose.assert_not_awaited()
 
 
-@pytest.mark.parametrize("value", ["text/plain", "application/json; charset=utf-8"])
+@pytest.mark.parametrize("value", ["text/plain", "application/json; charset=utf-8", "a",
+                                   "multipart/form-data; boundary=a b"])
 def test_ordinary_media_types_are_accepted(value):
     upload = AsyncMock(return_value="b" * 64)
     with patch("app.api.endpoints.data.upload_data_to_swarm", upload):
@@ -51,4 +53,5 @@ def test_the_rule_is_in_the_openapi_description():
     description = content_type["description"]
     assert "printable ascii" in description.lower()
     assert "empty" in description and "only spaces" in description
+    assert "starting and ending with a character that is not a space" in description
     assert "422" in description

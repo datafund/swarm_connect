@@ -425,12 +425,14 @@ async def upload_data(
     request: Request,
     stamp_id: str = Query(..., pattern=r"^[a-fA-F0-9]{64}$"),
     # Sent to Bee as a header, so printable ASCII and spaces only, starting
-    # with a character that is not a space.
+    # and ending with a character that is not a space (the HTTP client refuses
+    # a header value that ends in a space).
     content_type: str = Query(
-        "application/json", pattern=r"^[!-~][ -~]*$",
+        "application/json", pattern=r"^[!-~](?:[ -~]*[!-~])?$",
         description="Media type stored with the data. Printable ASCII characters and "
-                    "spaces only, starting with a character that is not a space: an empty "
-                    "value, a value of only spaces, or a value with a control character, a "
+                    "spaces only, starting and ending with a character that is not a "
+                    "space: an empty value, a value of only spaces, a value with a "
+                    "leading or trailing space, or a value with a control character, a "
                     "tab or a non-ASCII character is refused with 422 VALIDATION_ERROR.",
     ),
     validate_stamp: bool = False,
@@ -471,8 +473,9 @@ async def upload_data(
     - Upload as **multipart/form-data** with a `file` field
     - Valid `stamp_id` query parameter required
     - Optional `content_type` parameter (defaults to application/json): printable ASCII
-      and spaces only, starting with a non-space; an empty or all-space value, a control
-      character, a tab or a non-ASCII character gets 422
+      and spaces only, starting and ending with a character that is not a space; an empty
+      or all-space value, a leading or trailing space, a control character, a tab or a
+      non-ASCII character gets 422
     - Optional `validate_stamp` parameter (defaults to false)
     - Optional `deferred` parameter (defaults to false)
     - Optional `include_timing` parameter (defaults to false)
