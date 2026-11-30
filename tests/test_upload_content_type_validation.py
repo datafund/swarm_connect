@@ -16,7 +16,8 @@ VALID_STAMP_ID = "a" * 64
 
 
 @pytest.mark.parametrize("value", ["text/plain%0D%0AX-Extra:%201", "text/plain%00", "text/plain%0A",
-                                   "", "text/plain%09", "text/pl%C3%A4in", "text/plain%7F"])
+                                   "", "text/plain%09", "text/pl%C3%A4in", "text/plain%7F",
+                                   "%20", "%20%20%20", "%20text/plain"])
 def test_control_characters_are_refused_before_any_bee_call(value):
     upload = AsyncMock(return_value="b" * 64)
     diagnose = AsyncMock(return_value=None)
@@ -48,5 +49,6 @@ def test_the_rule_is_in_the_openapi_description():
     params = app.openapi()["paths"]["/api/v1/data/"]["post"]["parameters"]
     content_type = next(p for p in params if p["name"] == "content_type")
     description = content_type["description"]
-    assert "printable ascii" in description.lower() and "not empty" in description
+    assert "printable ascii" in description.lower()
+    assert "empty" in description and "only spaces" in description
     assert "422" in description
