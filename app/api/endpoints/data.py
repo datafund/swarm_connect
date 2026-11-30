@@ -38,6 +38,7 @@ from app.services.swarm_api import (
     validate_stamp_for_upload,
     check_upload_failure_reason,
     StampValidationError,
+    BeeResponseError,
     REDUNDANCY_LEVELS
 )
 from app.core.config import settings
@@ -616,6 +617,10 @@ async def upload_data(
             stamp_start = time.perf_counter()
             try:
                 await validate_stamp_for_upload(stamp_id, local_only=not validate_stamp)
+            except BeeResponseError as e:
+                # Bee's fault, not the request's: answer as for an HTTP error from Bee.
+                logger.error(f"Swarm API error during stamp validation: {exc_text(e)}")
+                raise HTTPException(status_code=502, detail="Failed to upload data to Swarm. The Bee node may be unavailable.")
             except StampValidationError as e:
                 # Build structured error response
                 detail = {

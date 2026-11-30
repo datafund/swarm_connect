@@ -128,3 +128,49 @@ def test_unexpected_listing_shape_pauses_the_pool_like_an_error(start, shape, re
     mgr, bought, state_file = start(shape, restart=restart)
     results = asyncio.run(mgr.check_and_replenish())
     _assert_paused_and_untouched(mgr, bought, results, state_file, restart)
+
+
+def _upload_with_validation(monkeypatch, shape):
+    """Upload with validate_stamp=true against a Bee that answers /batches in `shape`."""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services.metrics import bee_api_errors_total
+
+    client = FakeNode([A], shape).client()
+    monkeypatch.setattr("app.services.swarm_api.get_client", lambda: client)
+    monkeypatch.setattr("app.services.http_client.get_client", lambda: client)
+    counter = bee_api_errors_total.labels(endpoint="batches")
+    before = counter._value.get()
+    response = TestClient(app).post(
+        f"/api/v1/data/?stamp_id={A}&validate_stamp=true",
+        files={"file": ("test.json", b'{"test": "data"}', "application/json")},
+    )
+    return response, counter._value.get() - before
+
+
+def test_upload_with_validation_answers_502_for_an_unexpected_listing(monkeypatch):
+    # A Bee fault, not the caller's request: the same answer as an HTTP error from Bee.
+    response, counted = _upload_with_validation(monkeypatch, "null")
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Failed to upload data to Swarm. The Bee node may be unavailable."
+    assert counted == 1
+
+
+def test_upload_with_validation_answers_502_for_a_bee_http_error(monkeypatch):
+    # The answer the unexpected shape must match. The route looks the stamp up
+    # again to explain the failure, so Bee is called, and counted, twice here.
+    response, counted = _upload_with_validation(monkeypatch, "503")
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Failed to upload data to Swarm. The Bee node may be unavailable."
+    assert counted >= 1
+
+
+def test_an_unexpected_listing_is_a_bee_response_error_and_still_a_value_error(monkeypatch):
+    from app.services import swarm_api
+
+    client = FakeNode([A], "message").client()
+    monkeypatch.setattr("app.services.swarm_api.get_client", lambda: client)
+    with pytest.raises(swarm_api.BeeResponseError) as exc_info:
+        asyncio.run(swarm_api.get_all_stamps())
+    assert isinstance(exc_info.value, ValueError)
