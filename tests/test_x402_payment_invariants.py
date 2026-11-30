@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import secrets
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
@@ -22,13 +23,14 @@ from fastapi.testclient import TestClient
 import app.x402.idempotency as idem
 from app.core.config import settings
 from app.services import swarm_api
-from app.x402 import pricing
+from app.x402 import pricing, settlement
 from app.x402.dependency import require_x402_payment
 from app.x402.idempotency import IdempotencyStore, entry_id, idempotency_store
-from app.x402.middleware import X402Middleware
+from app.x402.middleware import X402Middleware, decode_payment_header
 from app.x402.models_v1 import SettleResponse, VerifyResponse
 from app.x402.ratelimit import reset_rate_limiter
-from app.x402.settlement import settle_payment, settle_refusal_is_definite
+from app.x402.settlement import (authorization_key, outcome_unknown, replay_guard, settle_payment,
+                                 settle_refusal_is_definite)
 from tests.x402_v2_builders import authorization, header_for, v1_payload
 
 ALICE = "0x" + "a1" * 20
@@ -161,15 +163,19 @@ def test_request_whose_key_was_claimed_by_a_retry_does_not_settle(fac, monkeypat
     app, bought = _stand_in(fac, before_settle=gate)
     eid = entry_id(ALICE, "POST", PATH, "k1")
     real_time = idem.time.time
+    first_auth = []
 
     async def run():
         async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://t") as c:
             h = lambda: {"X-PAYMENT": pay(), "Idempotency-Key": "k1"}
             body = {"depth": 17, "slow": True}
-            first = asyncio.create_task(c.post(PATH, json=body, headers=h()))
+            first_headers = h()
+            first_auth.append(authorization_key(decode_payment_header(first_headers["X-PAYMENT"])))
+            first = asyncio.create_task(c.post(PATH, json=body, headers=first_headers))
             while eid not in idempotency_store._pending:
                 await asyncio.sleep(0.01)
             first_token = idempotency_store._pending[eid][2]
+            assert replay_guard.is_reserved(first_auth[0])     # the key below is the one in use
             monkeypatch.setattr(idem.time, "time", lambda: real_time() + idem.IN_FLIGHT_TIMEOUT_SECONDS + 1)
             second = asyncio.create_task(c.post(PATH, json=body, headers=h()))
             while idempotency_store._pending.get(eid, (None, None, first_token))[2] == first_token:
@@ -180,6 +186,22 @@ def test_request_whose_key_was_claimed_by_a_retry_does_not_settle(fac, monkeypat
     first, second = asyncio.run(run())
     assert first.status_code == 503 and second.status_code == 201
     assert fac.settle.await_count == 1 and len(bought) == 1
+    # Refused as a state failure, its authorization released and its
+    # write-ahead taken back (in the background), so nothing marks it as
+    # possibly charged.
+    assert _code(first) == "PAYMENT_STATE_UNAVAILABLE"
+    key = first_auth[0]
+    assert key is not None and not replay_guard.is_reserved(key)
+    kid = settlement._key_id(key)
+
+    def left():
+        return kid in outcome_unknown._entries or kid in outcome_unknown._unasked
+
+    for _ in range(200):
+        if not left():
+            break
+        time.sleep(0.01)
+    assert not left() and not outcome_unknown.in_flight(key) and not outcome_unknown.contains(key)
 
 
 def test_final_result_reported_while_the_request_was_open_survives_its_failure(fac):
