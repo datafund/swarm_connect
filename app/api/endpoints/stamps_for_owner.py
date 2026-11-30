@@ -256,11 +256,13 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
             "code": "SIGNER_BUSY",
             "message": f"The gateway signer is busy ({e}). Nothing was sent and you were not charged; retry later."})
     except GnosisChainError as e:
-        # Raised for a connection that was never made or a transaction that
-        # reverted: no BZZ moved, so the hold is given back. The caller's
-        # payment is another matter: settled, it stands (#692). A receipt
-        # timeout is not a GnosisChainError (web3 raises TimeExhausted) and
-        # keeps the hold: it may still mine.
+        # Raised when createBatch was never sent (a connection that was never
+        # made, a transaction that could not be prepared, an approve whose
+        # receipt wait failed) or when it reverted: no BZZ moved, so the hold
+        # is given back. The caller's payment is another matter: settled, it
+        # stands (#692). A createBatch whose receipt wait failed is not a
+        # GnosisChainError: it raises TransactionPending above and keeps the
+        # hold, since it may still mine.
         spend_budget_tracker.release_hold(hold)
         # The exception text is RPC and contract internals (#104, #380); it is
         # logged for the operator and not returned to the caller.
@@ -272,8 +274,9 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
             "code": "CREATE_BATCH_FAILED",
             "message": "The batch could not be created on chain. Try again later."})
     except BaseException:
-        # Outcome uncertain (e.g. receipt timeout: the transaction may still
-        # mine): the hold stays, and is counted as such.
+        # Any other error, mainly from signing or send_raw_transaction: the
+        # transaction may have reached the node and may still mine, so the
+        # outcome is uncertain. The hold stays, and is counted as such.
         metrics.gateway_spend_uncertain_bzz_total.labels(operation="for-owner").inc(cost_bzz)
         raise
 

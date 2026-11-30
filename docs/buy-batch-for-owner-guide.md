@@ -77,7 +77,9 @@ Without payment (free tier, or x402 off) the same failures answer `503 SIGNER_BU
 
 The gateway's daily spend hold for the batch is given back whenever no BZZ was spent:
 every refusal above, a refused or failed settlement, and a failed createBatch. Only a
-receipt timeout (`202`, may still mine) keeps it.
+createBatch whose receipt wait failed keeps it: any error while waiting for the receipt
+(a timeout, or an RPC error while polling) is answered `202`, since the transaction may
+still mine.
 
 Concurrency: the gateway sends one transaction sequence at a time from its signer
 (nonce → `approve` → `createBatch` → receipt), and keeps a standing BZZ allowance of
