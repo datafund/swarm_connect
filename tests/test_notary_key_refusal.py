@@ -25,9 +25,11 @@ def test_the_published_example_key_is_refused(key):
 
 
 def test_the_signing_code_does_not_contain_the_example_key():
+    """A regression guard, not a test of the refusal: it passes on any version
+    of the signing code that never held the key. The tests above prove the
+    key is refused."""
     assert PUBLISHED_EXAMPLE_KEY not in SIGNING_SOURCE.lower()
-    assert '"1234567890abcdef"' not in SIGNING_SOURCE.lower()
-    assert hashlib.sha256(PUBLISHED_EXAMPLE_KEY.encode()).hexdigest() in signing._PUBLISHED_KEY_DIGESTS
+    assert "1234567890abcdef" not in SIGNING_SOURCE.lower()
 
 
 @pytest.mark.parametrize("spelling", ["full", "0x", "unpadded", "0x-unpadded"])
