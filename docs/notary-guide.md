@@ -311,6 +311,7 @@ Always handle these error codes:
 | `INVALID_DOCUMENT_FORMAT` | 400 | Document invalid JSON or missing `data` field |
 | `JSON_TOO_DEEP` | 400 | Document nested deeper than `NOTARY_MAX_JSON_DEPTH` levels. Refused before payment, so nothing is charged |
 | `INVALID_SIGN_OPTION` | 400 | `sign` parameter not "notary" |
+| `FILE_TOO_LARGE` | 413 | The file, or the signed document, is over the gateway's maximum upload size. Signing adds a signature and re-serialises the document, which can make it larger than the file you sent, so a file just under the limit can be refused after signing. Refused before payment, so nothing is charged |
 
 ---
 

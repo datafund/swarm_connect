@@ -192,7 +192,7 @@ the route answers the same `404`, and a Bee outage there is a `502`.
 
 | Code | Status | Meaning | What to do |
 |---|---|---|---|
-| `FILE_TOO_LARGE` | 413 (422 from `/pricing`) | The upload, or `upload_bytes` on `/pricing`, is over the gateway's maximum upload size. | Split the data, or use chunk uploads. |
+| `FILE_TOO_LARGE` | 413 (422 from `/pricing`) | The upload, or `upload_bytes` on `/pricing`, is over the gateway's maximum upload size. A `sign=notary` upload also gets this code when the signed document is over the limit, even if the file was not: signing adds a signature and re-serialises the document, which can make it larger. The message then starts with "Signed document". Checked before the payment is settled, so not charged. | Split the data, or use chunk uploads. For a `sign=notary` upload, leave room for the signature and the re-serialised JSON. |
 | `TAR_COMPRESSED` | 400 | `POST /data/manifest` was sent a gzip, bzip2, xz or zstd archive. Only an uncompressed tar is accepted; Bee stores a plain tar only. Not charged. | Create the archive with `tar -cf`, without `-z`, `-j` or `-J`. |
 | `TAR_TOO_MANY_ENTRIES` | 400 | The manifest archive has more entries (files, directories, links) than the gateway's `MANIFEST_MAX_MEMBERS` (default 10,000). Not charged. | Split it into several manifests. |
 | `TAR_PATH_TOO_LONG` | 400 | A manifest archive entry's path is longer than `MANIFEST_MAX_PATH_BYTES` (default 1024 bytes, UTF-8). Not charged. | Shorten the path. |
