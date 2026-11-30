@@ -232,9 +232,10 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
     try:
         result = await gnosis_chain_client.create_batch(owner, amount, depth, immutable=body.immutable)
     except TransactionPending as e:
-        # Broadcast, but no receipt in time (#368). This used to surface as an
-        # error, which told the caller they were not charged, while the
-        # transaction could still mine and spend our BZZ. The outcome is
+        # Broadcast, but the receipt wait failed: a timeout or an RPC error
+        # while polling (#368). This used to surface as an error, which told
+        # the caller they were not charged, while the transaction could still
+        # mine and spend our BZZ. The outcome is
         # unknown, so it is reported as unknown: 202 with the tx hash. The
         # payment stays settled, the same fail-closed rule as the spend
         # limits: money is only given back when the spend certainly did not
@@ -242,7 +243,15 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
         pending = True
         result = {"batch_id": e.batch_id, "tx_hash": e.tx_hash, "owner": e.owner}
         metrics.for_owner_batches_total.labels(status="pending").inc()
-        logger.warning(f"for-owner: createBatch {e.tx_hash} not confirmed in time; reported as pending")
+        # The error that ended the receipt wait is the innermost cause. Only
+        # its type is logged: an RPC error's text can carry the RPC URL, and
+        # with it a key.
+        root = e
+        while root.__cause__ is not None:
+            root = root.__cause__
+        cause = type(root).__name__ if root is not e else "unknown"
+        logger.warning(f"for-owner: createBatch {e.tx_hash} receipt wait failed ({cause}); "
+                       "reported as pending")
     except SignerBusy as e:
         # The signer became busy after the check above (a race). Nothing was
         # sent, so no BZZ moved; but a settled payment stands (#692).
@@ -256,11 +265,13 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
             "code": "SIGNER_BUSY",
             "message": f"The gateway signer is busy ({e}). Nothing was sent and you were not charged; retry later."})
     except GnosisChainError as e:
-        # Raised for a connection that was never made or a transaction that
-        # reverted: no BZZ moved, so the hold is given back. The caller's
-        # payment is another matter: settled, it stands (#692). A receipt
-        # timeout is not a GnosisChainError (web3 raises TimeExhausted) and
-        # keeps the hold: it may still mine.
+        # Raised when createBatch was never sent (a connection that was never
+        # made, a transaction that could not be prepared, an approve whose
+        # receipt wait failed) or when it reverted: no BZZ moved, so the hold
+        # is given back. The caller's payment is another matter: settled, it
+        # stands (#692). A createBatch whose receipt wait failed is not a
+        # GnosisChainError: it raises TransactionPending above and keeps the
+        # hold, since it may still mine.
         spend_budget_tracker.release_hold(hold)
         # The exception text is RPC and contract internals (#104, #380); it is
         # logged for the operator and not returned to the caller.
@@ -272,8 +283,9 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
             "code": "CREATE_BATCH_FAILED",
             "message": "The batch could not be created on chain. Try again later."})
     except BaseException:
-        # Outcome uncertain (e.g. receipt timeout: the transaction may still
-        # mine): the hold stays, and is counted as such.
+        # Errors not classified above, including signing, send_raw_transaction
+        # and RPC reads before the send. Whether anything reached the node is
+        # unknown here, so the hold stays and is counted as uncertain.
         metrics.gateway_spend_uncertain_bzz_total.labels(operation="for-owner").inc(cost_bzz)
         raise
 

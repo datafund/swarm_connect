@@ -47,8 +47,9 @@ Response `201`:
 The batch is created on-chain immediately but needs ~1–2 min to propagate before stamps
 are usable — poll the propagation fields or `GET /api/v1/stamps/{batchID}`.
 
-Response `202` (`"confirmed": false`): `createBatch` was broadcast but no receipt arrived
-in time (the gateway waits at most 120 s for approve + createBatch together). The
+Response `202` (`"confirmed": false`): `createBatch` was broadcast but the wait for its
+receipt failed: a timeout (the gateway waits at most 120 s for approve + createBatch
+together) or an RPC error. The
 transaction is **pending and may still mine**, so the request is not treated as failed and
 a payment is settled. `batchID` is already fixed (it derives from the signer and nonce).
 Look up `txHash` on Gnosis before retrying; a retry creates a second batch. The batch is
@@ -77,7 +78,9 @@ Without payment (free tier, or x402 off) the same failures answer `503 SIGNER_BU
 
 The gateway's daily spend hold for the batch is given back whenever no BZZ was spent:
 every refusal above, a refused or failed settlement, and a failed createBatch. Only a
-receipt timeout (`202`, may still mine) keeps it.
+createBatch whose receipt wait failed keeps it: any error while waiting for the receipt
+(a timeout, or an RPC error while polling) is answered `202`, since the transaction may
+still mine.
 
 Concurrency: the gateway sends one transaction sequence at a time from its signer
 (nonce → `approve` → `createBatch` → receipt), and keeps a standing BZZ allowance of

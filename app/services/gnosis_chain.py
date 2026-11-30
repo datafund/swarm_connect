@@ -27,7 +27,6 @@ from typing import Any, Dict, Optional
 from eth_abi import encode as abi_encode
 from eth_utils import keccak, to_checksum_address
 from web3 import Web3
-from web3.exceptions import TimeExhausted
 
 from app.core.config import settings
 
@@ -132,7 +131,10 @@ class SignerStateUnavailable(GnosisChainError):
 
 
 class TransactionPending(Exception):
-    """createBatch was broadcast but no receipt arrived in time (#368).
+    """createBatch was broadcast but the receipt wait failed (#368).
+
+    The wait ended with a timeout or another error, such as an RPC error while
+    polling, so whether the transaction mined is not known.
 
     Deliberately NOT a GnosisChainError: that means the batch was not created,
     and this does not. The transaction may still mine and spend the BZZ, so a
@@ -140,7 +142,7 @@ class TransactionPending(Exception):
     """
 
     def __init__(self, tx_hash: str, batch_id: str, owner: str):
-        super().__init__(f"transaction {tx_hash} not confirmed in time")
+        super().__init__(f"transaction {tx_hash} not confirmed")
         self.tx_hash = tx_hash
         self.batch_id = batch_id
         self.owner = owner
@@ -153,7 +155,11 @@ def compute_batch_id(sender: str, nonce: bytes) -> str:
 
 
 class _NotConfirmed(Exception):
-    """A sent transaction had no receipt within its share of RECEIPT_TIMEOUT_SECONDS."""
+    """The receipt wait for a sent transaction failed.
+
+    It ended with a timeout (its share of RECEIPT_TIMEOUT_SECONDS ran out) or
+    another error, such as an RPC error while polling.
+    """
 
     def __init__(self, tx_hash: str):
         super().__init__(tx_hash)
@@ -255,7 +261,9 @@ class GnosisChainClient:
         txh = w3.eth.send_raw_transaction(raw)
         try:
             receipt = w3.eth.wait_for_transaction_receipt(txh, timeout=timeout)
-        except TimeExhausted as e:
+        except Exception as e:
+            # Sent, so it may still mine: a timeout or an RPC error while
+            # polling is not a failure (TimeExhausted is one such error).
             raise _NotConfirmed(_hex(txh)) from e
         if receipt.status != 1:
             raise GnosisChainError(f"transaction reverted: {receipt.transactionHash.hex()}")
@@ -291,7 +299,7 @@ class GnosisChainClient:
                 self._ensure_allowance(w3, acct, bzz, postage_addr, total_cost, deadline)
             except _NotConfirmed as e:
                 # approve moves no BZZ, and createBatch was never sent.
-                raise GnosisChainError(f"approve {e.tx_hash} not confirmed in time") from e
+                raise GnosisChainError(f"approve {e.tx_hash} not confirmed") from e
 
             remaining = deadline - time.monotonic()
             if remaining < MIN_CREATE_BATCH_WAIT_SECONDS:
