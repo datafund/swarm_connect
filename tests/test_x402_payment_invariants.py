@@ -339,6 +339,34 @@ def test_paid_extend_recalculates_when_the_priced_depth_no_longer_matches(x402_o
     assert extend.await_args.kwargs["amount"] == recalculated
 
 
+def test_free_tier_extend_tops_up_a_fresh_amount_not_the_priced_one(x402_on, monkeypatch):
+    """Pricing runs for a free-tier request too and records the priced amount;
+    only a paid extension may use it. The free tier is not charged that price,
+    so it gets the amount recalculated from the current chain price."""
+    from app.api.endpoints import stamps
+    from app.services.stamp_ownership import stamp_ownership_manager
+    monkeypatch.setattr(settings, "X402_FREE_TIER_ENABLED", True)
+    stamp_ownership_manager.register_stamp(batch_id=BATCH, owner="shared", mode="free", source="direct_purchase")
+    f = _facilitator()
+    extend = AsyncMock(return_value=BATCH)
+    fresh = swarm_api.calculate_stamp_amount(48, 48000, minimum_validity_blocks=17280)
+    assert fresh != swarm_api.calculate_stamp_amount(48, 24000, minimum_validity_blocks=17280)
+    with patch("app.x402.dependency._get_facilitator_client", return_value=f), \
+         patch("app.services.swarm_api.get_all_stamps_processed",
+               new=AsyncMock(return_value=[{"batchID": BATCH, "depth": 20}])), \
+         patch("app.services.swarm_api.get_chainstate", new=_moving_chain_price()), \
+         patch("app.services.swarm_api.check_sufficient_funds", new=AsyncMock(return_value=FUNDS_OK)), \
+         patch("app.services.swarm_api.extend_postage_stamp", new=extend), \
+         patch("app.api.endpoints.stamps.get_batch_expiry", new=AsyncMock(return_value=None)):
+        r = TestClient(_gateway(f, stamps.router, "/api/v1/stamps")).patch(
+            f"/api/v1/stamps/{BATCH}/extend", json={"duration_hours": 48},
+            headers={"X-Payment-Mode": "free"})
+    assert r.status_code == 200, r.text
+    assert r.headers.get("X-Payment-Mode") == "free-tier"
+    assert f.verify.await_count == 0 and f.settle.await_count == 0
+    assert extend.await_args.kwargs["amount"] == fresh
+
+
 # --- micro-unit conversion ---------------------------------------------------
 
 
