@@ -506,13 +506,14 @@ def _check_before_payment(request: Request) -> None:
         if valid_topup_mb(raw) is None:
             raise HTTPException(status_code=422, detail=invalid_topup_mb_detail(raw))
         # The route's own 404 while chunk upload is off, in the handler's order
-        # (after the 422): before pricing, a 402 offer, a free-tier slot,
-        # verification and an Idempotency-Key replay. A stored result is not
-        # touched here, so it is still replayed once the feature is on again.
+        # (after the 422): before the header-conflict 400, the payments-unavailable
+        # 503, pricing, a 402 offer, a free-tier slot, verification and an
+        # Idempotency-Key replay. A stored result is not touched here, so while
+        # it is kept it is replayed once the feature is on again.
         if not settings.CHUNK_UPLOAD_ENABLED:
             raise HTTPException(status_code=404, detail=(
                 "Chunk upload is not enabled on this gateway. A paid result stored under an "
-                "Idempotency-Key is kept for its 24-hour lifetime and is returned once chunk "
+                "Idempotency-Key is kept for up to 24 hours and is returned once chunk "
                 "upload is enabled again."))
 
 
