@@ -94,7 +94,7 @@ python -m pytest tests/test_manifest_upload.py -v
 - Handles HTTP requests to Swarm Bee API (`/batches` endpoint)
 - Includes error handling for network issues and malformed responses
 - Supports both direct list responses and `{"batches": [...]}` wrapper formats
-- A 2xx `/batches` body of any other shape is a failed read: `get_all_stamps` raises `BeeResponseError` (a `ValueError` subclass) and counts it in `gateway_bee_api_errors_total{endpoint="batches"}`. The stamp list and `GET /stamps/{id}` answer 500, `/check` reports `API_ERROR`, and the upload route with `validate_stamp` answers 502, as for an HTTP error from Bee. The pool treats it as a failed sync and pauses. Before, the pool read it as "no batches": it dropped every held batch, deleted their ownership records, rewrote the state file and bought a full reserve again.
+- A 2xx `/batches` body of any other shape is a failed read: `get_all_stamps` raises `BeeResponseError` (a `ValueError` subclass) and counts it in `gateway_bee_api_errors_total{endpoint="batches"}`. The stamp list and `GET /stamps/{id}` answer 500, `/check` reports `API_ERROR`, and both upload routes (`POST /data/` and `POST /data/manifest`) with `validate_stamp` answer 502, as for an HTTP error from Bee. The pool treats it as a failed sync and pauses. Before, the pool read it as "no batches": it dropped every held batch, deleted their ownership records, rewrote the state file and bought a full reserve again.
 - `calculate_propagation_signals()`: Computes propagation timing for stamps purchased through this gateway
 
 **Stamp Purchase Tracker (`app/services/stamp_tracker.py`)**:

@@ -174,3 +174,31 @@ def test_an_unexpected_listing_is_a_bee_response_error_and_still_a_value_error(m
     with pytest.raises(swarm_api.BeeResponseError) as exc_info:
         asyncio.run(swarm_api.get_all_stamps())
     assert isinstance(exc_info.value, ValueError)
+
+
+def test_manifest_upload_with_validation_answers_502_for_an_unexpected_listing(monkeypatch):
+    import io
+    import tarfile
+
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    from app.services.metrics import bee_api_errors_total
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("a.txt")
+        info.size = 1
+        tar.addfile(info, io.BytesIO(b"a"))
+    client = FakeNode([A], "null").client()
+    monkeypatch.setattr("app.services.swarm_api.get_client", lambda: client)
+    monkeypatch.setattr("app.services.http_client.get_client", lambda: client)
+    counter = bee_api_errors_total.labels(endpoint="batches")
+    before = counter._value.get()
+    response = TestClient(app).post(
+        f"/api/v1/data/manifest?stamp_id={A}&validate_stamp=true",
+        files={"file": ("test.tar", buf.getvalue(), "application/x-tar")},
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Failed to upload collection to Swarm. The Bee node may be unavailable."
+    assert counter._value.get() - before == 1
