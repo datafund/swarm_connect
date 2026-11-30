@@ -288,3 +288,34 @@ def test_credit_top_up_is_refused_before_payment_while_chunk_upload_is_off(x402_
     assert retry.status_code == 404, retry.text
     assert "Idempotent-Replayed" not in retry.headers
     assert f.verify.await_count == 1 and f.settle.await_count == 1
+
+
+def test_credit_top_up_without_payment_gets_404_not_an_offer_while_chunk_upload_is_off(x402_on, monkeypatch):
+    """No 402 is offered for a disabled route, and nothing is priced or verified."""
+    from app.api.endpoints import chunks
+    monkeypatch.setattr(settings, "CHUNK_UPLOAD_ENABLED", False)
+    f = _facilitator()
+    monkeypatch.setattr("app.x402.dependency._get_facilitator_client", lambda: f)
+    price = AsyncMock(return_value={"price_usd": 0.02, "description": "t"})
+    monkeypatch.setattr("app.x402.dependency._calculate_price_for_request", price)
+    r = TestClient(_gateway(f, chunks.router, "/api/v1/chunks")).post("/api/v1/chunks/credit?mb=100")
+    assert r.status_code == 404, r.text
+    assert "accepts" not in r.text
+    assert price.await_count == 0
+    assert f.verify.await_count == 0 and f.settle.await_count == 0
+
+
+def test_credit_top_up_on_the_free_tier_uses_no_slot_while_chunk_upload_is_off(x402_on, monkeypatch):
+    from app.api.endpoints import chunks
+    from app.x402 import dependency
+    monkeypatch.setattr(settings, "CHUNK_UPLOAD_ENABLED", False)
+    monkeypatch.setattr(settings, "X402_FREE_TIER_ENABLED", True)
+    f = _facilitator()
+    monkeypatch.setattr("app.x402.dependency._get_facilitator_client", lambda: f)
+    slots = MagicMock(wraps=dependency.check_rate_limit)
+    monkeypatch.setattr("app.x402.dependency.check_rate_limit", slots)
+    r = TestClient(_gateway(f, chunks.router, "/api/v1/chunks")).post(
+        "/api/v1/chunks/credit?mb=100", headers={"X-Payment-Mode": "free"})
+    assert r.status_code == 404, r.text
+    assert slots.call_count == 0
+    assert f.verify.await_count == 0 and f.settle.await_count == 0

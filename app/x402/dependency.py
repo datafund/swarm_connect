@@ -495,7 +495,8 @@ def _check_before_payment(request: Request) -> None:
     POST /chunks/credit takes `mb` as a string on purpose (#260/#261), so FastAPI
     accepts "abc", "100.0" or "0" and the handler refuses them with 422. The
     same rule (valid_topup_mb) and the same 422 apply here, so such a request is
-    not priced, counted against the free tier or verified first.
+    not priced, counted against the free tier or verified first. Its 404 while
+    CHUNK_UPLOAD_ENABLED is off is given here too, for the same reason.
     """
     # Keyed to the handler rather than the path, so the rule applies exactly
     # where the handler that enforces it is mounted.
@@ -504,6 +505,15 @@ def _check_before_payment(request: Request) -> None:
         raw = request.query_params.get("mb")
         if valid_topup_mb(raw) is None:
             raise HTTPException(status_code=422, detail=invalid_topup_mb_detail(raw))
+        # The route's own 404 while chunk upload is off, in the handler's order
+        # (after the 422): before pricing, a 402 offer, a free-tier slot,
+        # verification and an Idempotency-Key replay. A stored result is not
+        # touched here, so it is still replayed once the feature is on again.
+        if not settings.CHUNK_UPLOAD_ENABLED:
+            raise HTTPException(status_code=404, detail=(
+                "Chunk upload is not enabled on this gateway. A paid result stored under an "
+                "Idempotency-Key is kept for its 24-hour lifetime and is returned once chunk "
+                "upload is enabled again."))
 
 
 def _decode_v1_payment(header_value, payment_requirements):
@@ -857,13 +867,6 @@ async def require_x402_payment(request: Request) -> None:
                 headers={**get_rate_limit_headers(stats),
                          "Retry-After": str(stats.get("window_seconds", 60))},
             )
-
-    # The credit route's own 404 while chunk upload is off, given before a
-    # payment is verified and before a stored Idempotency-Key result is replayed.
-    from app.api.endpoints.chunks import top_up_credit
-    if (not settings.CHUNK_UPLOAD_ENABLED
-            and getattr(request.scope.get("route"), "endpoint", None) is top_up_credit):
-        raise HTTPException(status_code=404, detail="Chunk upload is not enabled on this gateway.")
 
     # The requirements sent to the facilitator: the v1 ones, or for v2 the
     # gateway's own v2 offer (never the client's `accepted`, #607).
