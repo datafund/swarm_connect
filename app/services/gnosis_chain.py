@@ -131,7 +131,10 @@ class SignerStateUnavailable(GnosisChainError):
 
 
 class TransactionPending(Exception):
-    """createBatch was broadcast but no receipt arrived in time (#368).
+    """createBatch was broadcast but the receipt wait failed (#368).
+
+    The wait ended with a timeout or another error, such as an RPC error while
+    polling, so whether the transaction mined is not known.
 
     Deliberately NOT a GnosisChainError: that means the batch was not created,
     and this does not. The transaction may still mine and spend the BZZ, so a
@@ -152,7 +155,11 @@ def compute_batch_id(sender: str, nonce: bytes) -> str:
 
 
 class _NotConfirmed(Exception):
-    """A sent transaction had no receipt within its share of RECEIPT_TIMEOUT_SECONDS."""
+    """The receipt wait for a sent transaction failed.
+
+    It ended with a timeout (its share of RECEIPT_TIMEOUT_SECONDS ran out) or
+    another error, such as an RPC error while polling.
+    """
 
     def __init__(self, tx_hash: str):
         super().__init__(tx_hash)
@@ -292,7 +299,7 @@ class GnosisChainClient:
                 self._ensure_allowance(w3, acct, bzz, postage_addr, total_cost, deadline)
             except _NotConfirmed as e:
                 # approve moves no BZZ, and createBatch was never sent.
-                raise GnosisChainError(f"approve {e.tx_hash} not confirmed in time") from e
+                raise GnosisChainError(f"approve {e.tx_hash} not confirmed") from e
 
             remaining = deadline - time.monotonic()
             if remaining < MIN_CREATE_BATCH_WAIT_SECONDS:
