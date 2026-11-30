@@ -260,6 +260,13 @@ def test_settle_refusal_with_a_non_ascii_reason_is_not_definite():
     assert settle_refusal_is_definite(kelvin, None) is False
 
 
+def test_settle_refusal_padded_with_a_non_ascii_space_is_not_definite():
+    """The ASCII check comes before strip(), which also removes U+00A0."""
+    listed = "invalid_exact_evm_token_name_mismatch"
+    assert settle_refusal_is_definite(f" {listed} ", None) is True
+    assert settle_refusal_is_definite(f"\u00a0{listed}\u00a0", None) is False
+
+
 # --- chunk credit while chunk upload is off ---------------------------------
 
 
