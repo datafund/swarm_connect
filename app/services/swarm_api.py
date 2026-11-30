@@ -581,7 +581,7 @@ async def get_all_stamps_processed() -> List[Dict[str, Any]]:
 
     Raises:
         httpx2.HTTPError: If the HTTP request to the Swarm API fails.
-        BeeResponseError: If the /batches body is not a list or {"batches": [...]}.
+        BeeResponseError: If the /batches body is not JSON, or not a list or {"batches": [...]}.
     """
     # Get stamps data from both endpoints in parallel
     global_stamps, local_stamps = await asyncio.gather(

@@ -10,6 +10,7 @@ Bee is faked in process with httpx2.MockTransport; no socket is opened.
 """
 import asyncio
 import json
+import os
 
 import httpx2
 import pytest
@@ -109,7 +110,14 @@ def _owner(batch_id):
     return None if record is None else record.get("owner")
 
 
-def _assert_paused_and_untouched(mgr, bought, results, state_file, restart):
+def _file_identity(path):
+    # A rewrite replaces the file (os.replace), so the inode changes even when
+    # the content and the mtime come out the same.
+    st = os.stat(path)
+    return st.st_ino, st.st_mtime_ns
+
+
+def _assert_paused_and_untouched(mgr, bought, results, state_file, restart, before):
     assert results.get("skipped") is True
     assert mgr._last_sync_ok is False
     assert bought == []
@@ -118,6 +126,7 @@ def _assert_paused_and_untouched(mgr, bought, results, state_file, restart):
     assert _owner(A) == POOL_OWNER and _owner(B) == POOL_OWNER
     with open(state_file) as f:
         assert json.load(f) == sorted([A, B])
+    assert _file_identity(state_file) == before, "the state file was rewritten"
 
 
 def test_a_well_formed_listing_keeps_both_batches(start):
@@ -142,8 +151,21 @@ def test_a_listing_with_extra_top_level_keys_syncs_and_is_not_an_error(start):
 @pytest.mark.parametrize("shape", ["null", "message", "text", "notjson", "503"])
 def test_unexpected_listing_shape_pauses_the_pool_like_an_error(start, shape, restart):
     mgr, bought, state_file = start(shape, restart=restart)
+    before = _file_identity(state_file)
     results = asyncio.run(mgr.check_and_replenish())
-    _assert_paused_and_untouched(mgr, bought, results, state_file, restart)
+    _assert_paused_and_untouched(mgr, bought, results, state_file, restart, before)
+
+
+@pytest.mark.parametrize("shape", ["null", "message", "text", "notjson", "503"])
+def test_unexpected_listing_in_the_ttl_check_removes_nothing(start, shape):
+    # The TTL check runs after a good sync and from the held-batch re-check.
+    # Read as an empty listing, it removed every pool batch as no longer listed.
+    mgr, bought, state_file = start(shape)
+    before = _file_identity(state_file)
+    asyncio.run(mgr._update_stamp_ttls())
+    assert set(mgr._pool) == {A, B} and bought == []
+    assert _owner(A) == POOL_OWNER and _owner(B) == POOL_OWNER
+    assert _file_identity(state_file) == before
 
 
 def _upload_with_validation(monkeypatch, shape):
@@ -165,9 +187,10 @@ def _upload_with_validation(monkeypatch, shape):
     return response, counter._value.get() - before
 
 
-def test_upload_with_validation_answers_502_for_an_unexpected_listing(monkeypatch):
+@pytest.mark.parametrize("shape", ["null", "message", "text"])
+def test_upload_with_validation_answers_502_for_an_unexpected_listing(monkeypatch, shape):
     # A Bee fault, not the caller's request: the same answer as an HTTP error from Bee.
-    response, counted = _upload_with_validation(monkeypatch, "null")
+    response, counted = _upload_with_validation(monkeypatch, shape)
     assert response.status_code == 502
     assert response.json()["detail"] == "Failed to upload data to Swarm. The Bee node may be unavailable."
     assert counted == 1
@@ -199,7 +222,8 @@ def test_an_unexpected_listing_is_a_bee_response_error_and_still_a_value_error(m
     assert isinstance(exc_info.value, ValueError)
 
 
-def test_manifest_upload_with_validation_answers_502_for_an_unexpected_listing(monkeypatch):
+@pytest.mark.parametrize("shape", ["null", "message", "text", "notjson"])
+def test_manifest_upload_with_validation_answers_502_for_an_unexpected_listing(monkeypatch, shape):
     import io
     import tarfile
 
@@ -213,7 +237,7 @@ def test_manifest_upload_with_validation_answers_502_for_an_unexpected_listing(m
         info = tarfile.TarInfo("a.txt")
         info.size = 1
         tar.addfile(info, io.BytesIO(b"a"))
-    client = FakeNode([A], "null").client()
+    client = FakeNode([A], shape).client()
     monkeypatch.setattr("app.services.swarm_api.get_client", lambda: client)
     monkeypatch.setattr("app.services.http_client.get_client", lambda: client)
     counter = bee_api_errors_total.labels(endpoint="batches")
