@@ -35,9 +35,11 @@ def test_a_listed_key_is_refused_in_every_spelling_the_loader_accepts(monkeypatc
     # The example key has no leading zero, so it has no shorter spelling. A key
     # with leading zeros shows that the digest is taken after the loader
     # removes 0x and pads to 64 characters.
+    # raising=False: without the digest list, the loader accepts the key, so
+    # the test fails on what the loader does, not on a missing attribute.
     key = "00" + "ab" * 31
     monkeypatch.setattr(signing, "_PUBLISHED_KEY_DIGESTS",
-                        frozenset({hashlib.sha256(key.encode()).hexdigest()}))
+                        frozenset({hashlib.sha256(key.encode()).hexdigest()}), raising=False)
     short = key.lstrip("0")
     given = {"full": key, "0x": "0x" + key, "unpadded": short, "0x-unpadded": "0x" + short}[spelling]
     with pytest.raises(SigningServiceError, match="documentation example"):
