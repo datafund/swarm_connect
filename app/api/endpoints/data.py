@@ -424,7 +424,17 @@ _OWNER_SIG_DESC = (
 async def upload_data(
     request: Request,
     stamp_id: str = Query(..., pattern=r"^[a-fA-F0-9]{64}$"),
-    content_type: str = "application/json",
+    # Sent to Bee as a header, so printable ASCII and spaces only, starting
+    # and ending with a character that is not a space (the HTTP client refuses
+    # a header value that ends in a space).
+    content_type: str = Query(
+        "application/json", pattern=r"^[!-~](?:[ -~]*[!-~])?$",
+        description="Media type stored with the data. Printable ASCII characters and "
+                    "spaces only, starting and ending with a character that is not a "
+                    "space: an empty value, a value of only spaces, a value with a "
+                    "leading or trailing space, or a value with a control character, a "
+                    "tab or a non-ASCII character is refused with 422 VALIDATION_ERROR.",
+    ),
     validate_stamp: bool = False,
     deferred: bool = False,
     include_timing: bool = False,
@@ -462,7 +472,10 @@ async def upload_data(
     **Requirements**:
     - Upload as **multipart/form-data** with a `file` field
     - Valid `stamp_id` query parameter required
-    - Optional `content_type` parameter (defaults to application/json)
+    - Optional `content_type` parameter (defaults to application/json): printable ASCII
+      and spaces only, starting and ending with a character that is not a space; an empty
+      or all-space value, a leading or trailing space, a control character, a tab or a
+      non-ASCII character gets 422
     - Optional `validate_stamp` parameter (defaults to false)
     - Optional `deferred` parameter (defaults to false)
     - Optional `include_timing` parameter (defaults to false)
@@ -665,6 +678,17 @@ async def upload_data(
                 data_bytes = signed_doc.raw_json.encode('utf-8')
                 content_type = "application/json"  # Signed documents are always JSON
                 logger.info(f"Document signed by notary, signatures count: {len(signed_doc.signatures)}")
+                # Signing re-serialises the document, so the stored bytes can
+                # outgrow the file checked above: hold them to the same limit.
+                if len(data_bytes) > max_size:
+                    raise HTTPException(
+                        status_code=413,
+                        detail={
+                            "code": "FILE_TOO_LARGE",
+                            "message": f"Signed document exceeds maximum size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
+                            "max_size_mb": settings.MAX_UPLOAD_SIZE_MB
+                        }
+                    )
                 # Counted once the signed document is stored, below: a success
                 # counted here, before the upload, let the Notarized Share KPI
                 # exceed 100% whenever a signed upload then failed (#518).
