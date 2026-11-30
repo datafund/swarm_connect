@@ -126,6 +126,28 @@ def test_signed_document_at_the_limit_boundary(monkeypatch, over_by, status):
         upload.assert_not_awaited()
 
 
+def test_same_input_without_signing_uploads_unchanged(monkeypatch):
+    # The document refused once signed is under the limit as sent, so without
+    # sign=notary it uploads as is: the second check belongs to signing only.
+    monkeypatch.setattr(settings, "NOTARY_ENABLED", True)
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 1)
+    monkeypatch.setattr(settings, "X402_ENABLED", False)
+    body = _nested_document(depth=60, leaves=20000)
+    signed = _service().sign_document(body).raw_json.encode("utf-8")
+    assert len(body) < 1024 * 1024 < len(signed)
+
+    upload = AsyncMock(return_value="b" * 64)
+    with patch("app.api.endpoints.data.upload_data_to_swarm", upload):
+        r = TestClient(app).post(
+            f"/api/v1/data/?stamp_id={VALID_STAMP_ID}",
+            files={"file": ("doc.json", io.BytesIO(body), "application/json")},
+        )
+
+    assert r.status_code == 200, r.text
+    upload.assert_awaited_once()
+    assert upload.await_args.kwargs["data"] == body
+
+
 @pytest.fixture
 def x402_on(monkeypatch):
     monkeypatch.setattr(settings, "X402_ENABLED", True)
