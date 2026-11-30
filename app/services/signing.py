@@ -19,8 +19,14 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 
-# Keys that have appeared in public documentation: anyone could sign with them.
-_PUBLISHED_KEYS = frozenset({"1234567890abcdef" * 4})
+# SHA-256 digests of keys that have appeared in public documentation: anyone
+# could sign with them. Each digest is of the normalised key (64 lowercase hex
+# characters, no 0x prefix), so the key itself is not written here.
+_PUBLISHED_KEY_DIGESTS = frozenset({
+    # The NOTARY_PRIVATE_KEY example that docs/notary-guide.md printed until
+    # the guide switched to a placeholder.
+    "35ab52a17f6ba835f9243d9fd1549534ff663ce66f30660022f47c004be622bd",
+})
 
 
 class SigningServiceError(Exception):
@@ -67,7 +73,7 @@ class SigningService:
                 # Pad to 64 hex chars (32 bytes) if necessary
                 key_hex = key_hex.zfill(64)
 
-                if key_hex.lower() in _PUBLISHED_KEYS:
+                if hashlib.sha256(key_hex.lower().encode()).hexdigest() in _PUBLISHED_KEY_DIGESTS:
                     raise ValueError("this key was published as a documentation example; "
                                      "generate one with scripts/generate_notary_key.py")
 
