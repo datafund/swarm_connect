@@ -12,9 +12,25 @@ The Provenance Gateway is a FastAPI service in front of a Swarm Bee node. It sel
 | URL | `https://provenance-gateway.datafund.io` | `https://provenance-gateway.dev.datafund.io` |
 | x402 network | `base` (Base mainnet) | `base-sepolia` (test USDC) |
 
-## Real money
+## Status
 
-**Production x402 payments are real USDC on Base mainnet.** The software is alpha: there are no guarantees, and refunds should not be expected. See the [alpha notice](../../ALPHA_NOTICE.md). To confirm the network of any gateway before you pay, read `network` and `asset` from `GET /api/v1/pricing`.
+- This toolkit is **alpha** software. There are no guarantees, and refunds should not be expected. Spend small amounts, and test on the staging gateway or the free tier first.
+- Payments on the production gateway are **real USDC on Base mainnet**.
+- On-chain anchoring uses the DataProvenance contract on **Base Sepolia, a testnet**. Testnet gas has no monetary value, and a testnet has no guarantee that it or its records will last. No DataProvenance contract is deployed on Base mainnet yet, so do not present an anchor as a permanent mainnet record.
+- Swarm keeps data only while its postage stamp is valid. A new stamp bought with the default settings lasts about 25 hours. The expiry time is an estimate at the current storage price, and a stamp from the gateway's pool has whatever validity it has left. After the stamp expires, the data may no longer be retrievable.
+
+See the [alpha notice](../../ALPHA_NOTICE.md). To confirm the network of any gateway before you pay, read `network` and `asset` from `GET /api/v1/pricing`.
+
+## Regulations
+
+Provenance records are evidence: a content hash, a time, a signer, and links between versions of the data. Such records can help an organization document where data came from and how it was prepared. Some EU rules ask for this kind of documentation. Examples:
+
+- The EU AI Act (Regulation (EU) 2024/1689). Article 10(2) asks for data governance practices for the training data of high-risk AI systems, including the origin of the data and how it was prepared. Article 53(1)(d) asks providers of general-purpose AI models to publish a sufficiently detailed summary of the content used for training.
+- The EU Data Act (Regulation (EU) 2023/2854), on fair access to and use of data, including data from connected products and related services. Article 33(1)(a) asks participants in data spaces to describe their datasets, including how the data was collected.
+
+Using this toolkit does not make anyone compliant with these or other laws, and this skill is not legal advice. Do not tell the user that it does.
+
+**Personal data.** Do not upload personal data without the user's explicit decision. Content on Swarm cannot be deleted on request. It stays retrievable until its stamp expires, and copies can remain after that. This makes it hard to meet the right to erasure in the GDPR (Regulation (EU) 2016/679, Article 17). An on-chain anchor stores only a hash, not the data, and the hash cannot be removed from the chain. Under the GDPR, a hash of personal data is generally still personal data, because anyone who holds the original data can link the hash to it (Article 4(5) and Recital 26; EDPB Guidelines 02/2025 on blockchain, paragraph 52).
 
 ## Safe defaults
 
@@ -93,7 +109,7 @@ curl -s -X POST "$GW/api/v1/data/?stamp_id=<BATCH_ID>&sign=notary" \
 
 - Query parameters: `stamp_id` (required, 64 hex characters), `content_type` (default `application/json`), `redundancy` (0 to 4, default 2), `deferred` (default `false`), `validate_stamp` (default `false`), `include_timing` (default `false`) and `sign`.
 - `sign=notary` adds the notary signature. The file must be a JSON object with a `data` field, and can have a `signatures` array. Other content gets `400 INVALID_DOCUMENT_FORMAT`. Check `GET /api/v1/notary/info` first: `available` must be `true`.
-- Success returns `reference`, `message` and `expires_at`. Data can disappear after `expires_at` unless the stamp is extended.
+- Success returns `reference`, `message` and `expires_at`, the stamp's estimated expiry (see [Status](#status)). Extend the stamp to keep the data longer.
 
 ## Download
 

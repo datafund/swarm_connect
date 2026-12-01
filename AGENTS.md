@@ -13,6 +13,7 @@ Safe defaults:
 - Never spend (an x402 payment, a stamp purchase or an on-chain transaction) without the user's explicit approval of the amount.
 - Always set a per-payment cap in your client, and refuse any 402 above it.
 - Never put a private key in a command line, in a file in the repository or in the conversation. Read it from an environment variable, such as `X402_PRIVATE_KEY` in the samples in `docs/samples/`.
+- Alpha software; anchoring is on Base Sepolia (testnet); see the Status and Regulations sections of the skill, including the rule on personal data.
 
 ## Working on this repository
 
