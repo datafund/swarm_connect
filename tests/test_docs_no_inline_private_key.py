@@ -29,7 +29,7 @@ SCANNED = sorted(set(_tracked_markdown()) | set(SAMPLES))
 
 # A key variable given a key value inline, such as `X402_PRIVATE_KEY=0x...`
 # before a command or after `export`, with or without quotes or spaces.
-INLINE_KEY = re.compile(r"\b[A-Z0-9_]*PRIVATE_KEY\s*=\s*[\"']?0x")
+INLINE_KEY = re.compile(r"\b[A-Z0-9_]*PRIVATE_KEY\s*=\s*[\"']?0[xX]")
 
 # The files with a paid example, and the key variable each example reads.
 KEY_EXAMPLES = {
@@ -40,6 +40,17 @@ KEY_EXAMPLES = {
 }
 WARNING = "Do not type the key on the command line"
 SMALL_WALLET = "separate wallet with a small balance"
+
+
+@pytest.mark.parametrize("line", [
+    "X402_PRIVATE_KEY=0x...",
+    "X402_PRIVATE_KEY=0XABC",
+    'export X402_PRIVATE_KEY="0x..."',
+    "export GNOSIS_PRIVATE_KEY='0XABC'",
+    "TEST_WALLET_PRIVATE_KEY = 0x...",
+])
+def test_the_pattern_flags_every_inline_key_spelling(line):
+    assert INLINE_KEY.search(line)
 
 
 def test_the_scan_covers_the_x402_files():
