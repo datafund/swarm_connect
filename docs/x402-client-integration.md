@@ -191,6 +191,8 @@ gateway pins). There is no `X402Client` class. The pieces a client needs are:
 Automatic, for spec-shape gateways:
 
 ```python
+import os
+
 from eth_account import Account
 from x402.clients.requests import x402_requests
 
@@ -207,7 +209,8 @@ def pinned(accepts, network_filter=None, scheme_filter=None, max_value=None):
     return x402Client.default_payment_requirements_selector(ok, None, "exact", max_value)
 
 
-session = x402_requests(Account.from_key(PRIVATE_KEY), max_value=100_000,  # refuse > $0.10
+key = os.environ["X402_PRIVATE_KEY"]           # never a key written in the code
+session = x402_requests(Account.from_key(key), max_value=100_000,  # refuse > $0.10
                         payment_requirements_selector=pinned)
 response = session.post(
     "https://gateway.example.com/api/v1/stamps/",
@@ -616,10 +619,15 @@ Point the samples at a local gateway (see the [Testing Guide](./x402-testing-gui
 
 ```bash
 python docs/samples/x402_client.py --gateway http://localhost:8000            # free tier
-X402_PRIVATE_KEY=0x... python docs/samples/x402_client.py --gateway http://localhost:8000 --paid
+read -rs X402_PRIVATE_KEY && export X402_PRIVATE_KEY   # only for --paid: paste the key, then Enter
+python docs/samples/x402_client.py --gateway http://localhost:8000 --paid
 node docs/samples/x402_client.mjs http://localhost:8000 [--paid]
 docs/samples/x402_curl.sh http://localhost:8000
 ```
+
+Do not type the key on the command line, where the shell history saves it, and
+use a separate wallet with a small balance. `read -rs` (bash or zsh) reads the
+key without showing it or saving it.
 
 Each one buys a stamp, waits for it to become usable, uploads a small file,
 downloads it and compares the bytes. It exits non-zero on any failure, so it

@@ -157,10 +157,13 @@ buys a stamp, waits until it is usable, uploads a file and downloads it again.
 With `--paid` it answers each 402 by signing a USDC payment with your key:
 
 ```bash
-TEST_WALLET_PRIVATE_KEY=0x...   # client wallet with testnet USDC
-X402_PRIVATE_KEY=$TEST_WALLET_PRIVATE_KEY \
-  python docs/samples/x402_client.py --gateway http://localhost:8000 --paid --network base-sepolia
+read -rs X402_PRIVATE_KEY && export X402_PRIVATE_KEY   # paste the key, then Enter
+python docs/samples/x402_client.py --gateway http://localhost:8000 --paid --network base-sepolia
 ```
+
+Do not type the key on the command line, where the shell history saves it, and
+use a separate wallet with a small balance (a client wallet with testnet USDC).
+`read -rs` (bash or zsh) reads the key without showing it or saving it.
 
 Expected output (the purchase answers **201 Created**, the upload 200):
 ```
@@ -188,13 +191,17 @@ Without `--paid` it uses the free tier (`X-Payment-Mode: free`), which needs
 
 ```bash
 # Set environment
-export TEST_WALLET_PRIVATE_KEY=0x...
+read -rs TEST_WALLET_PRIVATE_KEY && export TEST_WALLET_PRIVATE_KEY   # paste the key, then Enter
 export GATEWAY_URL=http://localhost:8000   # default: staging; TEST_GATEWAY_URL still works
 export RUN_LIVE_TESTS=1
 
 # Run live tests
 pytest tests/test_x402_live.py -v -s
 ```
+
+Do not type the key on the command line, where the shell history saves it, and
+use a separate wallet with a small balance. The payment test pays from this
+wallet.
 
 ## How x402 Payment Flow Works
 

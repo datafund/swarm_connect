@@ -3,7 +3,12 @@
 //
 //   node x402_client.mjs http://localhost:8000                 # free tier
 //   npm install x402@1.2.0 viem                                # only for --paid
-//   X402_PRIVATE_KEY=0x... node x402_client.mjs http://localhost:8000 --paid
+//   read -rs X402_PRIVATE_KEY && export X402_PRIVATE_KEY      # paste the key, then Enter
+//   node x402_client.mjs http://localhost:8000 --paid
+//
+// Do not type the key on the command line, where the shell history saves it,
+// and use a separate wallet with a small balance. `read -rs` (bash or zsh)
+// reads the key without showing it or saving it.
 //
 // --paid signs an EIP-3009 USDC authorization for the price the gateway quotes,
 // but only for USDC on NETWORK (base-sepolia; pass --network=base for mainnet)
