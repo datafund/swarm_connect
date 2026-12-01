@@ -6,20 +6,30 @@ in terminal logs and screen recordings. The examples read the key at a hidden
 prompt instead, and warn next to each example.
 """
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Every Markdown file at the root and under docs/, and the client samples.
+
+def _tracked_markdown():
+    """Every Markdown file git tracks, except test fixtures."""
+    out = subprocess.run(["git", "ls-files", "-z", "*.md"], cwd=ROOT,
+                         capture_output=True, text=True, check=True).stdout
+    return [ROOT / name for name in out.split("\0")
+            if name and not name.startswith("tests/fixtures/")]
+
+
+# Every tracked Markdown file, and the client samples.
 SAMPLES = [p for p in (ROOT / "docs" / "samples").iterdir()
            if p.is_file() and p.suffix in {".py", ".mjs", ".sh", ".js"}]
-SCANNED = sorted([*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md"), *SAMPLES])
+SCANNED = sorted(set(_tracked_markdown()) | set(SAMPLES))
 
 # A key variable given a key value inline, such as `X402_PRIVATE_KEY=0x...`
-# before a command or after `export`.
-INLINE_KEY = re.compile(r"\b[A-Z0-9_]*PRIVATE_KEY=0x")
+# before a command or after `export`, with or without quotes or spaces.
+INLINE_KEY = re.compile(r"\b[A-Z0-9_]*PRIVATE_KEY\s*=\s*[\"']?0x")
 
 # The files with a paid example, and the key variable each example reads.
 KEY_EXAMPLES = {
