@@ -158,6 +158,11 @@ async def _calculate_price_for_request(request: Request) -> dict:
             duration_hours=parsed.duration_hours, amount=parsed.amount,
         )
         what = f"{parsed.amount} PLUR/chunk" if parsed.amount is not None else f"{parsed.duration_hours or 25}h"
+        # The handler tops up exactly this amount, as a purchase does (#361).
+        details = quote.get("details") or {}
+        if "amount" in details:
+            request.state.x402_priced_extension = {"batch_id": batch_id, "depth": depth,
+                                                   "amount": details["amount"]}
         return {
             "price_usd": quote["price_usd"],
             "description": f"Extend stamp (depth {depth}, {what})",
@@ -490,7 +495,8 @@ def _check_before_payment(request: Request) -> None:
     POST /chunks/credit takes `mb` as a string on purpose (#260/#261), so FastAPI
     accepts "abc", "100.0" or "0" and the handler refuses them with 422. The
     same rule (valid_topup_mb) and the same 422 apply here, so such a request is
-    not priced, counted against the free tier or verified first.
+    not priced, counted against the free tier or verified first. Its 404 while
+    CHUNK_UPLOAD_ENABLED is off is given here too, for the same reason.
     """
     # Keyed to the handler rather than the path, so the rule applies exactly
     # where the handler that enforces it is mounted.
@@ -499,6 +505,16 @@ def _check_before_payment(request: Request) -> None:
         raw = request.query_params.get("mb")
         if valid_topup_mb(raw) is None:
             raise HTTPException(status_code=422, detail=invalid_topup_mb_detail(raw))
+        # The route's own 404 while chunk upload is off, in the handler's order
+        # (after the 422): before the header-conflict 400, the payments-unavailable
+        # 503, pricing, a 402 offer, a free-tier slot, verification and an
+        # Idempotency-Key replay. A stored result is not touched here, so while
+        # it is kept it is replayed once the feature is on again.
+        if not settings.CHUNK_UPLOAD_ENABLED:
+            raise HTTPException(status_code=404, detail=(
+                "Chunk upload is not enabled on this gateway. A paid result stored under an "
+                "Idempotency-Key is kept for up to 24 hours and is returned once chunk "
+                "upload is enabled again."))
 
 
 def _decode_v1_payment(header_value, payment_requirements):
