@@ -135,7 +135,7 @@ explicit opt-in, on separate switches:
 | `RUN_LIVE_TESTS=1` | run the live modules at all | off |
 | `GATEWAY_URL=...` | which gateway to talk to (both modules; `TEST_GATEWAY_URL` is a legacy alias) | staging (**never** production) |
 | `ALLOW_LIVE_STAMP_PURCHASE=1` | let a test have the gateway buy a postage batch (the integration fixture's fallback, and `test_free_tier_access`) | off |
-| `TEST_WALLET_PRIVATE_KEY=0x...` | run `test_payment_with_x402_client`, which **pays** from that wallet for a batch | unset |
+| `TEST_WALLET_PRIVATE_KEY` | run `test_payment_with_x402_client`, which **pays** from that wallet for a batch. Set it with `read -rs TEST_WALLET_PRIVATE_KEY && export TEST_WALLET_PRIVATE_KEY`, not on the command line, and use a separate wallet with a small balance | unset |
 
 The x402 payment and free-tier tests also read `GET /health` and skip unless the
 gateway reports x402 enabled (and the free tier, for the free-tier tests). With x402
