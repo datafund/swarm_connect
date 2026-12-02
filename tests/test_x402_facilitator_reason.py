@@ -12,7 +12,7 @@ listed pre-broadcast codes are (settlement.settle_refusal_is_definite), and
 that very RPC error is what a facilitator sends when sending the transaction
 failed, possibly after it was broadcast. It is an unknown outcome now, and the
 text is still never shown; the unknown-outcome log line carries it escaped on
-one line (repr), the audit record as it came.
+one line (repr then, one_line since #649), the audit record as it came.
 """
 import logging
 from unittest.mock import AsyncMock
@@ -32,6 +32,8 @@ RAW = ('Missing or invalid parameters.\nDouble check you have provided the corre
        'Request body: {"method":"eth_sendRawTransaction","params":["0x02f8b1"]}')
 CODE = "invalid_exact_evm_nonce_already_used"
 PAYER = "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+# The signer of create_valid_payment_header(): the payer a facilitator reports (#647).
+SIGNER = "0x1234567890abcdef1234567890abcdef12345678"
 
 
 def _assert_hidden(r, placeholder=True):
@@ -46,17 +48,23 @@ def _assert_hidden(r, placeholder=True):
 
 
 def _logged_in_full(caplog):
-    return any(RAW in rec.getMessage() for rec in caplog.records)
+    """The whole text, escaped on one log line (#649: CR/LF in facilitator
+    text no longer reach the log raw; RAW fits the 200-character cut)."""
+    return _logged_in_full_on_one_line(caplog)
 
 
 def _logged_in_full_on_one_line(caplog):
-    """The whole text, escaped by repr, in one log line (#660)."""
+    """The whole text, escaped (repr in #660, one_line since #649), in one log line."""
     escaped = RAW.replace("\n", "\\n")
     return any(escaped in rec.getMessage() and "\n" not in rec.getMessage() for rec in caplog.records)
 
 
 def _audited_in_full():
-    return any(isinstance(v, str) and RAW in v
+    """The whole text in an audit record, escaped on one line (#741: audit
+    text is one_line(value, limit=2000), so CR/LF are \\r and \\n there;
+    RAW, 188 characters, fits whole)."""
+    escaped = RAW.replace("\n", "\\n")
+    return any(isinstance(v, str) and escaped in v and "\n" not in v
                for e in read_audit_log(max_entries=1000) for v in e.get("data", {}).values())
 
 
@@ -137,7 +145,7 @@ def test_outcome_unknown_refusal_hides_free_text(env):
     # free text is itself an unknown outcome, a 502, so the 409's `reason`
     # comes from a verify refusal or a listed settle code).
     fac = _facilitator(RuntimeError("facilitator down"))
-    good = VerifyResponse(isValid=True, payer=PAYER)
+    good = VerifyResponse(isValid=True, payer=SIGNER)
     fac.verify = AsyncMock(side_effect=[good, _verify_rejects(RAW)])
     header = create_valid_payment_header()
     assert _run(fac, header=header).status_code == 502
@@ -150,7 +158,7 @@ def test_outcome_unknown_refusal_hides_free_text(env):
 
 def test_outcome_unknown_verify_refusal_hides_free_text(env):
     fac = _facilitator(RuntimeError("facilitator down"))
-    good = VerifyResponse(isValid=True, payer=PAYER)
+    good = VerifyResponse(isValid=True, payer=SIGNER)
     fac.verify = AsyncMock(side_effect=[good, _verify_rejects(RAW)])
     header = create_valid_payment_header()
     assert _run(fac, header=header).status_code == 502

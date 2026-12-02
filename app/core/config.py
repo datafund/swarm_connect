@@ -1,4 +1,5 @@
 # app/core/config.py
+import ipaddress
 import os
 from typing import Optional, List
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -51,11 +52,72 @@ def parse_x402_protocol_versions(value) -> tuple:
     return tuple(sorted(int(t) for t in tokens))
 
 
+# The peers allowed to say who the caller is through X-Forwarded-For (#723):
+# loopback and the private ranges, the same list as Caddy's `private_ranges`.
+# The hosted proxy reaches the gateway either over loopback or, inside the
+# container, from the Docker bridge gateway (a 172.16.0.0/12 address by
+# default); both are covered. Which of the two the hosted peer actually is has
+# not been measured (hypothesis).
+DEFAULT_TRUSTED_PROXY_CIDRS = "127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+
+# TRUSTED_PROXY_CIDRS value meaning "any peer, or none": the behaviour before #723.
+TRUST_ANY_PEER = "*"
+
+
+def parse_trusted_proxy_cidrs(value):
+    """TRUSTED_PROXY_CIDRS as TRUST_ANY_PEER or a tuple of ip_network (#723).
+
+    Comma-separated networks or bare addresses (a bare address is one host);
+    whitespace and empty entries are ignored, so the tuple can be empty. `*` on
+    its own trusts any peer. Raises ValueError for anything else: a network
+    with host bits set ("10.0.0.1/8", strict parsing, so a typo is not silently
+    widened), `*` mixed with networks, a zone id, an IPv4-mapped IPv6 network
+    ("::ffff:10.0.0.0/104": a mapped peer is matched as IPv4, so such an entry
+    could never match), or text that is not a network.
+    """
+    if not isinstance(value, str):
+        raise ValueError("TRUSTED_PROXY_CIDRS must be text: comma-separated networks, or *")
+    entries = [e.strip() for e in value.split(",") if e.strip()]
+    if TRUST_ANY_PEER in entries:
+        if len(entries) != 1:
+            raise ValueError("TRUSTED_PROXY_CIDRS: * means any peer and cannot be combined with networks")
+        return TRUST_ANY_PEER
+    networks = []
+    mapped = ipaddress.ip_network("::ffff:0:0/96")
+    for entry in entries:
+        try:
+            if "%" in entry:
+                raise ValueError("zone id")
+            net = ipaddress.ip_network(entry, strict=True)
+        except ValueError:
+            raise ValueError(
+                f"TRUSTED_PROXY_CIDRS: {entry[:64]!r} is not a network such as 10.0.0.0/8 "
+                "or an address (host bits must be zero)"
+            ) from None
+        if net.version == 6 and net.subnet_of(mapped):
+            ipv4 = ipaddress.ip_network(
+                (int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96))
+            raise ValueError(
+                f"TRUSTED_PROXY_CIDRS: {entry[:64]!r} is an IPv4-mapped IPv6 network, which "
+                f"never matches (mapped peers are checked as IPv4); use {ipv4} instead"
+            )
+        networks.append(net)
+    return tuple(networks)
+
+
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Provenance Gateway"
-    # Where the approved service terms are published; shown on / as terms_url
-    # (#383). Empty (null) until the terms are approved: TERMS.md is a draft.
+    # Where the alpha notice (ALPHA_NOTICE.md) is published; shown on / as
+    # terms_url (#383) and linked from /docs and from the messages to a caller
+    # who may have paid for nothing. By decision (#685) the alpha notice stands
+    # in for full terms. Empty: null on /, and not linked.
     TERMS_URL: str = ""
+    # Contact for feedback and problem reports to the developers and the
+    # organisation (#686), e.g. an email address. Shown on / as support_contact
+    # and named in the messages to a caller who may have paid for nothing. Not
+    # a refund channel. Empty: null on /, and the messages say "the gateway
+    # operator".
+    SUPPORT_CONTACT: str = ""
     API_V1_STR: str = "/api/v1"
     SWARM_BEE_API_URL: AnyHttpUrl  # validates that it's a URL
 
@@ -364,6 +426,14 @@ class Settings(BaseSettings):
     # This provides proof that a document existed at a specific time, signed by the gateway.
     NOTARY_ENABLED: bool = False  # Master switch for notary signing feature
     NOTARY_PRIVATE_KEY: Optional[str] = None  # Hex-encoded private key for signing (without 0x prefix)
+    # Deepest nesting of objects and arrays accepted in a document sent with
+    # sign=notary (#695). Separate from MAX_JSON_DEPTH (20, for JSON request
+    # bodies): notary documents are user content and can nest further. The
+    # upper bound keeps signing within Python's recursion limit: the signed
+    # document is re-encoded with json.dumps(indent=2), whose pure-Python
+    # encoder recurses once per level. A RecursionError there is answered
+    # 400 JSON_TOO_DEEP as well, never 500.
+    NOTARY_MAX_JSON_DEPTH: int = Field(64, ge=1, le=1000)
 
     # === Stamp Propagation Timing ===
     STAMP_PROPAGATION_SECONDS: int = 120  # Expected propagation delay after purchase (~2 minutes)
@@ -375,6 +445,16 @@ class Settings(BaseSettings):
     # reference, not only ones uploaded here, so without a cap a few requests
     # for large content could exhaust memory and the chequebook.
     MAX_DOWNLOAD_SIZE_MB: int = Field(25, ge=1)
+    # Limits on the TAR archive of POST /data/manifest (#694). It is parsed
+    # before the payment is settled, so these keep a refused archive cheap.
+    # The archive must be uncompressed, so its content is bounded by
+    # MAX_UPLOAD_SIZE_MB; these bound what that content may describe.
+    MANIFEST_MAX_MEMBERS: int = Field(10_000, ge=1)       # entries of any type
+    MANIFEST_MAX_PATH_BYTES: int = Field(1024, ge=1)      # one entry's path, UTF-8
+    MANIFEST_MAX_PATH_DEPTH: int = Field(64, ge=1)        # path components
+    # One PAX extended header or GNU long name/link header, in bytes. Global PAX
+    # headers and sparse entries are refused whatever their size.
+    MANIFEST_MAX_EXTENDED_HEADER_BYTES: int = Field(64 * 1024, ge=512)
     # Total time allowed for fetching one download from Bee. httpx2 timeouts
     # apply per read, so a slow trickle could otherwise hold the request open.
     DOWNLOAD_TIMEOUT_SECONDS: int = Field(120, ge=1)
@@ -481,8 +561,8 @@ class Settings(BaseSettings):
     # 1 TB, far above any legitimate top-up.
     BANDWIDTH_CREDIT_MAX_TOPUP_MB: int = 1_000_000
 
-    # === JSON Body Limits ===
-    MAX_JSON_BODY_BYTES: int = 1_048_576  # Maximum JSON body size (1 MB)
+    # === Request Body Limits ===
+    MAX_JSON_BODY_BYTES: int = 1_048_576  # Maximum request body size, any Content-Type except upload routes (1 MB, #717)
     MAX_JSON_DEPTH: int = 20  # Maximum JSON nesting depth
 
     # === Global Rate Limiting ===
@@ -490,14 +570,32 @@ class Settings(BaseSettings):
     # locate the caller in X-Forwarded-For. See app/core/client_ip.py.
     #
     # 1 is correct for the standard deployment: Caddy terminates TLS and
-    # forwards to the gateway on loopback. Raise it if a CDN or load balancer is
+    # forwards to the gateway's port published on host loopback (inside the
+    # container the peer is then believed to be the Docker bridge address; not
+    # measured on the hosts). Raise it if a CDN or load balancer is
     # added in front, and set it to 0 if the application is exposed directly, in
     # which case forwarding headers are ignored rather than half-trusted.
     #
-    # Getting this too HIGH groups callers together, which over-limits and is
-    # visible as complaints. Too LOW lets a caller pick their own identity, which
-    # under-limits and is visible as nothing at all.
+    # Too LOW (fewer than the real number of proxies) reads an address one of
+    # our own proxies added, so every caller behind it shares one budget, which
+    # over-limits and is visible as complaints. Too HIGH reads an entry further
+    # left, which the caller wrote, so a caller who sends the header picks their
+    # own identity, which under-limits and is visible as nothing at all. A
+    # header with fewer entries than the setting falls back to the direct peer.
     TRUSTED_PROXY_HOPS: int = 1
+
+    # The connection peers whose X-Forwarded-For is read (#723), comma-separated
+    # networks or addresses. From any other peer the header is ignored and the
+    # peer itself is the caller, so a caller who reaches the gateway without
+    # going through the proxy cannot pick a new identity per request. The
+    # default is loopback plus the private ranges (DEFAULT_TRUSTED_PROXY_CIDRS),
+    # meant to cover the hosted Docker setup whichever peer it presents (that
+    # the hosted peer is in it is a hypothesis, not measured on the hosts); a
+    # peer outside it is logged once. `*` trusts any peer, the behaviour before
+    # #723. Not used when TRUSTED_PROXY_HOPS is 0, but still validated: an
+    # invalid entry fails at startup whatever the hops, an empty list only
+    # with hops above 0. IPv4-mapped IPv6 entries are refused; use IPv4.
+    TRUSTED_PROXY_CIDRS: str = DEFAULT_TRUSTED_PROXY_CIDRS
 
     RATE_LIMIT_ENABLED: bool = True  # Enable global rate limiting
     RATE_LIMIT_PER_MINUTE: int = 60  # Requests per minute per IP
@@ -568,6 +666,31 @@ class Settings(BaseSettings):
                             "BEE_MAX_CONCURRENT_CALLS - BEE_RESERVED_BACKGROUND_CALLS")
         if problems:
             raise ValueError("; ".join(problems))
+        return self
+
+    @field_validator("TRUSTED_PROXY_CIDRS", mode="before")
+    @classmethod
+    def check_trusted_proxy_cidrs(cls, v):
+        """Fail at startup on an invalid entry; store the entries stripped (#723)."""
+        parsed = parse_trusted_proxy_cidrs(v)
+        if parsed == TRUST_ANY_PEER:
+            return TRUST_ANY_PEER
+        return ",".join(e.strip() for e in v.split(",") if e.strip())
+
+    @model_validator(mode="after")
+    def check_trusted_proxies_listed(self):
+        """An empty list with hops above 0 is refused (#723).
+
+        It would ignore every X-Forwarded-For and put every caller behind the
+        proxy in one bucket. It is more likely an empty variable than intent;
+        TRUSTED_PROXY_HOPS=0 says "ignore the headers" explicitly.
+        """
+        if self.TRUSTED_PROXY_HOPS > 0 and parse_trusted_proxy_cidrs(self.TRUSTED_PROXY_CIDRS) == ():
+            raise ValueError(
+                "TRUSTED_PROXY_CIDRS is empty but TRUSTED_PROXY_HOPS is above 0: list the "
+                "proxy's network, use * for any peer, or set TRUSTED_PROXY_HOPS=0 to ignore "
+                "forwarding headers"
+            )
         return self
 
     @field_validator("X402_BLACKLIST_IPS", "X402_WHITELIST_IPS", mode="before")

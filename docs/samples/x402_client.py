@@ -3,8 +3,13 @@
 the free tier or paying with x402.
 
     pip install "x402==1.0.0" requests
-    python x402_client.py --gateway http://localhost:8000              # free tier
-    X402_PRIVATE_KEY=0x... python x402_client.py --gateway ... --paid  # pay with USDC
+    python x402_client.py --gateway http://localhost:8000    # free tier
+    read -rs X402_PRIVATE_KEY && export X402_PRIVATE_KEY     # paste the key, then Enter
+    python x402_client.py --gateway ... --paid               # pay with USDC
+
+Do not type the key on the command line, where the shell history saves it, and
+use a separate wallet with a small balance. `read -rs` (bash or zsh) reads the
+key without showing it or saving it.
 
 --paid signs an EIP-3009 USDC authorization with X402_PRIVATE_KEY for the price
 the gateway quotes, but only for USDC on --network (base-sepolia unless you pass

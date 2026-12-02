@@ -10,6 +10,7 @@ import logging
 import secrets
 
 from app.x402.settlement import settle_payment
+from app.core.support import report_advice
 from app.x402.openapi_docs import paid_route_openapi
 from app.core.config import settings
 from app.x402.networks import to_v1
@@ -738,7 +739,7 @@ async def _finish_pending_purchase(request: Request, label: str, depth: int, amo
         resolve_idempotent_result(idem, status.HTTP_500_INTERNAL_SERVER_ERROR, json.dumps({
             "code": "DELIVERY_FAILED_AFTER_PAYMENT",
             "message": ("The payment was collected but the batch could not be found on the node. "
-                        "Contact the operator with this transaction for a refund."),
+                        + report_advice("transaction")),
             "transaction": tx,
             "x402_status": "settled_not_delivered",
         }).encode())
@@ -759,8 +760,8 @@ async def _finish_pending_purchase(request: Request, label: str, depth: int, amo
                 in_flight = False
             except httpx2.HTTPError as e:
                 if not _outcome_unknown(e):
-                    # The full text, which _bee_error_detail leaves out (#549).
-                    logger.error(f"Bee refused a paid purchase (label {label}, tx {tx}): {e}")
+                    # Type and status only: the log reaches the public deploy log (#659).
+                    logger.error(f"Bee refused a paid purchase (label {label}, tx {tx}): {exc_text(e)}")
                     # A definite 4xx spent nothing: give the hold back now rather
                     # than keep it until midnight (#468). Any other answer may
                     # have spent, so it stays charged and is counted as uncertain.
@@ -836,7 +837,7 @@ async def _finish_pending_purchase(request: Request, label: str, depth: int, amo
                 swarm_api.get_chainstate(), _LATE_EXPIRY_PRICE_TIMEOUT_SECONDS))["currentPrice"])
             expires_at = expiry_from_amount(amount, price)
         except Exception as e:
-            logger.warning(f"No expiry for late-delivered batch {batch_id[:16]}: {e!r}")
+            logger.warning(f"No expiry for late-delivered batch {batch_id[:16]}: {exc_text(e)}")
         finally:
             body = StampPurchaseResponse(batchID=batch_id, message="Postage stamp purchased successfully",
                                          expires_at=expires_at)
@@ -952,7 +953,7 @@ async def purchase_stamp(
                     start_block = swarm_api.coerce_int((await swarm_api.get_chainstate()).get("block"), -1)
                     start_block = start_block if start_block >= 0 else None
                 except Exception as e:
-                    logger.warning(f"No chain block before a paid purchase: {e}")
+                    logger.warning(f"No chain block before a paid purchase: {exc_text(e)}")
 
             # Collect the payment immediately before the purchase: every check
             # above can refuse the request, and a refusal must not cost anything.
@@ -1233,6 +1234,12 @@ async def extend_stamp(
                         "minimum_amount": minimum,
                     },
                 )
+        elif (getattr(request.state, "x402_mode", None) == "paid"
+              and (priced := getattr(request.state, "x402_priced_extension", None))
+              and priced["batch_id"] == stamp_id and priced["depth"] == stamp_depth):
+            # A paid top-up adds exactly the amount its price was computed for,
+            # not one recalculated from a later chain-price read (as #361 for purchases).
+            amount = priced["amount"]
         else:
             # Calculate amount from duration (default 25 hours)
             duration_hours = extension_request.duration_hours or 25

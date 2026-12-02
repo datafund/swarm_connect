@@ -236,7 +236,8 @@ class TestDistinctCallersExportsOnlyACount:
 
     def test_no_caller_identity_reaches_the_metrics_endpoint(self):
         """The end-to-end guarantee, asserted against the real exposition."""
-        client.get("/api/v1/data/abc",
+        # From a peer in TRUSTED_PROXY_CIDRS, so 203.0.113.50 is the caller (#723).
+        TestClient(app, client=("127.0.0.1", 50000)).get("/api/v1/data/abc",
                    headers={"User-Agent": "swarm-provenance-mcp/0.1.0",
                             "X-Forwarded-For": "203.0.113.50"})
         body = TestClient(app).get("/metrics").text

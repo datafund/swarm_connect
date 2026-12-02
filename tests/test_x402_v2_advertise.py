@@ -43,7 +43,7 @@ from tests.x402_v2_builders import (
 # The golden capture's 402s, by name, and whether their body carries an offer.
 WITH_OFFER = ("no_header_stamps", "no_header_extend", "no_header_data", "no_header_manifest",
               "no_header_credit", "free_tier_disabled", "invalid_header",
-              "verify_invalid", "payer_not_address", "unsupported_payload", "payer_mismatch",
+              "verify_invalid", "payer_not_address", "unsupported_payload",
               "already_used", "settle_refused_before_delivery", "idempotency_original_auth",
               "no_header_free_tier_on")
 # PAYMENT-SIGNATURE before v2 is enabled: with "1" a 402 X402_VERSION_UNSUPPORTED
@@ -53,6 +53,10 @@ V1_ONLY = ("version_unsupported", "version_unsupported_free_tier_on")
 # The middleware's own settlement refusal after the work ran: its body has no
 # offer (PAYMENT_SETTLEMENT_FAILED with x402_status only), so nothing to advertise.
 WITHOUT_OFFER = ("settle_refused_after_response",)
+# Not 402s at all: a facilitator answer that contradicts the signed
+# authorization is a 502 with no offer (#740), so nothing to advertise and
+# nothing to sign again from.
+BAD_GATEWAY_NO_OFFER = ("payer_mismatch",)
 
 
 @pytest.fixture
@@ -83,7 +87,7 @@ def recorded(monkeypatch):
 @pytest.mark.parametrize("network", golden.NETWORKS)
 def test_dual_mode_every_402_with_an_offer_carries_the_header(gateway, recorded, network):
     responses = recorded(gateway, network, "1,2")
-    assert set(WITH_OFFER) | set(WITHOUT_OFFER) <= set(responses)
+    assert set(WITH_OFFER) | set(WITHOUT_OFFER) | set(BAD_GATEWAY_NO_OFFER) <= set(responses)
     expected_golden = json.loads(golden._golden(network).read_text())
     for name in V1_ONLY:
         assert responses[name][1].status_code == 400, name
@@ -100,13 +104,21 @@ def test_dual_mode_every_402_with_an_offer_carries_the_header(gateway, recorded,
         summary, r = responses[name]
         assert r.status_code == 402 and "accepts" not in r.json(), name
         assert "PAYMENT-REQUIRED" not in r.headers, name
+    for name in BAD_GATEWAY_NO_OFFER:
+        summary, r = responses[name]
+        assert r.status_code == 502, name
+        assert summary == expected_golden[name], f"{name}: the body changed"
+        body = r.json()
+        for part in (body, body["detail"]):
+            assert "accepts" not in part and "x402Version" not in part, name
+        assert "PAYMENT-REQUIRED" not in r.headers, name
 
 
 @pytest.mark.parametrize("network", golden.NETWORKS)
 def test_default_setting_sends_no_header_anywhere(gateway, recorded, network):
     responses = recorded(gateway, network, "1")
     expected_golden = json.loads(golden._golden(network).read_text())
-    assert set(WITH_OFFER) | set(V1_ONLY) <= set(responses)
+    assert set(WITH_OFFER) | set(V1_ONLY) | set(BAD_GATEWAY_NO_OFFER) <= set(responses)
     for name, (summary, r) in responses.items():
         assert "PAYMENT-REQUIRED" not in r.headers, name
         assert summary == expected_golden[name], name

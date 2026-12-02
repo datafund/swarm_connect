@@ -4,6 +4,22 @@ A FastAPI service for Swarm network access with x402 payments, notary signing, a
 > ⚠️ **ALPHA SOFTWARE - PROOF OF CONCEPT**
 > This software is in **Alpha stage** and should be considered a **Proof of Concept**. Use for testing and experimentation only. Not recommended for production use.
 
+> ⚠️ **REAL MONEY ON THE HOSTED GATEWAY**
+> The hosted gateway at `provenance-gateway.datafund.io` charges real USDC on Base mainnet. The software is alpha: there are no guarantees and refunds should not be expected. Spend small amounts, set a per-payment cap in your client, and test on staging or the free tier first. See the [alpha notice](ALPHA_NOTICE.md). Feedback and problem reports: info@datafund.io (a feedback contact, not a refund contact).
+
+### Hosted gateways
+
+| | Production | Staging |
+|---|---|---|
+| URL | `provenance-gateway.datafund.io` | `provenance-gateway.dev.datafund.io` |
+| Network | `base` / `eip155:8453` | `base-sepolia` / `eip155:84532` |
+| Token | USDC `0x8335…2913`, real money | test USDC `0x036C…CF7e` |
+| x402 | v1 and v2 | v1 and v2 |
+| Free tier | `X-Payment-Mode: free`, 3 requests/min | same |
+| Notes | | stores on the real Swarm network; for integration testing only |
+
+For AI agents: see the [gateway skill](skills/swarm-provenance-gateway/SKILL.md) and [AGENTS.md](AGENTS.md).
+
 > ⚠️ **DATA PERSISTENCE WARNING**
 > Storage on Swarm is **rented storage** with limited time periods. The default configuration uses very short rental periods (approximately **1 day**). **Do not expect uploaded data to persist longer than the rental period.** Data will become unavailable when the postage stamp expires.
 >
@@ -54,7 +70,7 @@ swarm_connect/
 ``` 
 
 
-> **Data retention.** Swarm keeps data only while the stamp it was uploaded with is valid. Stamp purchase, extension, pool acquire and upload responses include `expires_at`: an **estimate** (UTC, at today's storage price) of when the stamp runs out. Extend the stamp (`PATCH /api/v1/stamps/{id}/extend`) well before then, or the data can disappear. Pool stamps come with at least about a day left; purchased stamps last the requested duration. Service terms: [TERMS.md](TERMS.md) (draft; linked as `terms_url` from `GET /` once `TERMS_URL` is set).
+> **Data retention.** Swarm keeps data only while the stamp it was uploaded with is valid. Stamp purchase, extension, pool acquire and upload responses include `expires_at`: an **estimate** (UTC, at today's storage price) of when the stamp runs out. Extend the stamp (`PATCH /api/v1/stamps/{id}/extend`) well before then, or the data can disappear. Pool stamps come with at least about a day left; purchased stamps last the requested duration. See the [alpha notice](ALPHA_NOTICE.md) (linked as `terms_url` from `GET /` once `TERMS_URL` is set).
 
 ## Running
 
@@ -339,9 +355,10 @@ Swarm Connect is a FastAPI-based API gateway that provides comprehensive access 
 - `POST /api/v1/data/manifest?stamp_id={id}`: Upload TAR archive as collection/manifest (15x faster for batch uploads)
 - `GET /api/v1/data/{reference}`: Download raw data from Swarm (returns bytes directly)
 - `GET /api/v1/data/{reference}/json`: Download data with JSON metadata (base64-encoded)
+- `GET /api/v1/data/{reference}/{path}`: Download one file of a collection uploaded with `/data/manifest`
 
 #### Debug (read-only Bee diagnostics)
-- `GET /api/v1/debug/bee/{path}`: signature-gated read-only proxy to allow-listed Bee diagnostic endpoints (`topology`, `addresses`, `peers`, `status`, `chainstate`, …) for operators who only have gateway access. Disabled (404) unless `DEBUG_ALLOWED_ADDRESSES` is set; requires an EIP-191 signature from an allow-listed address (`X-Debug-Timestamp` + `X-Debug-Signature` over `swarm-connect-debug:<unix_ts>`). No shared secret is stored.
+- `GET /api/v1/debug/bee/{path}`: signature-gated read-only proxy to allow-listed Bee diagnostic endpoints (`topology`, `addresses`, `peers`, `status`, `chainstate`, …; the exact list, sub-paths included, is in CLAUDE.md) for operators who only have gateway access. Dot segments (also percent-encoded), empty segments, backslashes, a slash encoded twice (`%252f`) and query strings are refused with 403 before Bee is called; a single `%2f` is decoded by the server and acts as a separator. Disabled (404) unless `DEBUG_ALLOWED_ADDRESSES` is set; requires an EIP-191 signature from an allow-listed address (`X-Debug-Timestamp` + `X-Debug-Signature` over `swarm-connect-debug:<unix_ts>`). No shared secret is stored.
 
 #### Chunk Forwarding (pre-stamped)
 - `POST /api/v1/chunks/`: Forward a single **client-supplied pre-stamped** chunk to Swarm. Send the raw chunk as the body and the marshaled stamp in the `Swarm-Postage-Stamp` header. The client owns the postage batch and stamps locally; the gateway is a thin forwarder (does not verify the stamp — Bee does). Optional `?deferred=true`. Requires `CHUNK_UPLOAD_ENABLED=true` (returns 404 when disabled). When x402 is enabled, the upload spends prepaid bandwidth credit: present the bearer token from the top-up in the `X-Bandwidth-Credit-Token` header (the chunk's byte length is debited). A **free tier** is also available — send `X-Payment-Mode: free` to draw from a per-IP daily byte quota (`CHUNK_UPLOAD_FREE_TIER_MB_PER_DAY`); exceeding it returns `429`.
@@ -704,11 +721,15 @@ The W3C Server-Timing header is visible in browser DevTools Network tab for easy
 #### `POST /api/v1/data/manifest?stamp_id={id}&validate_stamp={bool}&deferred={bool}&include_timing={bool}&redundancy={level}`
 Upload multiple files as a TAR archive collection/manifest.
 - **Performance**: 15x faster than individual uploads (50 files in ~500ms vs ~14s)
-- **Request**: Multipart form-data with TAR archive file
+- **Request**: Multipart form-data with an **uncompressed** TAR archive file (`tar -cf`). A gzip, bzip2, xz or zstd archive gets 400 `TAR_COMPRESSED`: Bee stores a plain tar only. Limits (#694): at most `MANIFEST_MAX_MEMBERS` entries (default 10,000, directories included; 400 `TAR_TOO_MANY_ENTRIES`), each path at most `MANIFEST_MAX_PATH_BYTES` bytes (default 1024; `TAR_PATH_TOO_LONG`) and `MANIFEST_MAX_PATH_DEPTH` levels (default 64; `TAR_PATH_TOO_DEEP`). PAX and GNU extension headers are limited: each PAX extended header and GNU long name or long link name at most `MANIFEST_MAX_EXTENDED_HEADER_BYTES` (default 65536), at most four in front of one entry, at most one global PAX header of at most 512 bytes (`git archive` writes one), and no sparse entries; otherwise 400 `TAR_EXTENDED_HEADER_REFUSED`. A refused archive is refused before payment and not charged.
 - **validate_stamp**: Optional (default: false) - Pre-validate stamp before upload
 - **deferred**: Optional (default: false) - Use deferred upload mode (see table above)
 - **include_timing**: Optional (default: false) - Include timing breakdown in response
 - **redundancy**: Optional (default: 2) - Erasure coding level (0-4) - see redundancy table above
+- **index_document**: Optional - name of a regular file at the archive's root that `GET /api/v1/data/{reference}` returns (Bee also serves that name for every directory, so `docs/` returns `docs/<name>`). No `/` in it. Default: `index.html` when the archive has one at its root.
+- **error_document**: Optional - path of a regular file in the archive that Bee returns, with status 200, for any path the collection does not have.
+- An `index_document` or `error_document` that is not a regular file in the archive, or is not printable ASCII (0x20-0x7E, no leading or trailing space; it goes to Bee in a header), gets 400 `INDEX_DOCUMENT_INVALID` / `ERROR_DOCUMENT_INVALID` before payment (not charged).
+- **Reference change**: an archive with `index.html` at its root (`index.html` or `./index.html`) now gets `index.html` as its index document, so it gets a different reference than the same archive uploaded before #700. An archive without a root `index.html` gets the same reference as before.
 - **Response**: `{"reference": "manifest-hash...", "file_count": 50, "message": "Collection uploaded successfully", "timing": null}`
 
 **Usage Example:**
@@ -747,7 +768,7 @@ curl -X POST "http://localhost:8000/api/v1/data/manifest?stamp_id=YOUR_STAMP_ID&
     "stamp_validate_ms": null,
     "file_read_ms": 0.35,
     "tar_validate_ms": 1.22,
-    "tar_count_ms": 0.89,
+    "tar_count_ms": 0.0,
     "bee_upload_ms": 487.15,
     "total_ms": 489.92,
     "file_count": 50,
@@ -759,8 +780,16 @@ curl -X POST "http://localhost:8000/api/v1/data/manifest?stamp_id=YOUR_STAMP_ID&
 The `ms_per_file` and `files_per_second` metrics are useful for comparing local Bee node performance vs gateway performance.
 
 **Accessing individual files after upload:**
-- Via Bee node: `GET /bzz/{manifest_reference}/{file_path}`
-- Via bee-js: Use `MantarayNode.unmarshal()` to extract individual file references
+- Through the gateway: `GET /api/v1/data/{reference}/{file_path}` (see below)
+- `GET /api/v1/data/{reference}` returns the index document, and 404 for a collection without one
+- Via a Bee node: `GET /bzz/{reference}/{file_path}`
+
+```bash
+tar -cf site.tar index.html assets/logo.png
+curl -X POST "http://localhost:8000/api/v1/data/manifest?stamp_id=YOUR_STAMP_ID" -F "file=@site.tar"
+curl -O -J "http://localhost:8000/api/v1/data/REFERENCE/assets/logo.png"
+curl -O -J "http://localhost:8000/api/v1/data/REFERENCE"          # index.html
+```
 
 #### `GET /api/v1/data/{reference}`
 Download raw data from Swarm as a file (triggers browser download).
@@ -769,6 +798,7 @@ Download raw data from Swarm as a file (triggers browser download).
 - **Headers**:
   - `Content-Disposition: attachment; filename="provenance-abc12345.json"`
   - `Content-Type`: Auto-detected (application/json, image/png, etc.)
+  - `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`: a collection's index document is often HTML, and is never run as a page of the gateway (#700)
 - **Filenames**:
   - JSON data → `provenance-{hash}.json`
   - Images → `image-{hash}.png/jpg`
@@ -781,6 +811,17 @@ Download data as JSON with metadata (for API clients).
 - **Use case**: Web apps, mobile apps, API integrations needing metadata
 - **Response**: `{"data": "base64-encoded-content", "content_type": "application/json", "size": 2048, "reference": "abc..."}`
 - **Benefits**: Get file metadata without triggering download, programmatic access
+
+A `404` from this route or from `GET /api/v1/data/{reference}` is `"Data not found for reference <ref>. ..."`. The gateway cannot tell a reference that does not exist from a collection uploaded without an index document, so the message names the path route for the second case.
+
+#### `GET /api/v1/data/{reference}/{path}`
+Download one file of a collection uploaded with `POST /api/v1/data/manifest`. Always free, like the other downloads, with the same size limit (`MAX_DOWNLOAD_SIZE_MB`, 413 `DOWNLOAD_TOO_LARGE`), timeout (504) and rate limit.
+- **Path**: the file's path in the archive (`./assets/a.txt` in the archive is `assets/a.txt`). Percent-encode a name with spaces, `#`, `?` or `%`.
+- **Trailing slash**: `docs/` returns that directory's index document, when the collection has one.
+- **Refused** with 400 `PATH_INVALID`: `.` and `..` segments (also percent-encoded), empty segments, backslashes, control characters, a slash encoded twice (`%252F`), paths over `MANIFEST_MAX_PATH_BYTES`. A plain `%2F` is decoded by the server before routing and acts as a separator: `a%2Fb` is `a/b`.
+- **`json` at the root**: `/api/v1/data/{reference}/json` is the JSON-metadata route above, so a file named exactly `json` at a collection's root cannot be fetched here (fetch it from a Bee node). `sub/json` is not affected.
+- **Headers**: `Content-Type` as Bee reports it (`application/octet-stream` when Bee reports none), `Content-Disposition: attachment` with the file's name, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, `X-Swarm-Reference`. HTML and SVG are always downloads, never pages of the gateway: to serve a collection as a website, use a Swarm `bzz` gateway.
+- **Errors**: 404 `COLLECTION_PATH_NOT_FOUND` (the collection has no such file; with an `error_document`, Bee returns that document with 200 instead), 404 `DATA_NOT_FOUND` (nothing for this reference, or not a collection), 422 for a malformed reference.
 
 ### Wallet Information Endpoints
 
@@ -923,7 +964,7 @@ When the limit is exceeded, the gateway returns **429**:
 
 **x402 startup checks** (#370): with `X402_ENABLED=true` the gateway refuses to start on an unknown `X402_NETWORK` (only `base` and `base-sepolia`, or their CAIP-2 ids `eip155:8453` and `eip155:84532`, #599), a missing, zero or mis-checksummed `X402_PAY_TO_ADDRESS`, a mainnet paired with the public x402.org facilitator (test networks only), or inconsistent facilitator credentials (`X402_FACILITATOR_CDP_API_KEY_ID`/`_SECRET`, the PayAI API key `X402_FACILITATOR_PAYAI_API_KEY_ID`/`_SECRET` (#662), or `X402_FACILITATOR_BEARER_TOKEN`; at most one). The pay-to wallet's Base ETH balance is shown on `/health` for information only; the facilitator pays settlement gas.
 
-**Exempt paths** (never rate-limited): `/`, `/health`, `/docs`, `/redoc`, `/api/v1/openapi.json`, `/metrics`. With x402 billing on, pre-stamped chunk uploads (`POST /api/v1/chunks/`) are also exempt, because each chunk is already paid for per byte (prepaid credit or the free daily quota).
+**Exempt paths** (never rate-limited): `/`, `/health`, `/docs`, `/redoc`, `/api/v1/openapi.json`, `/metrics`. With x402 billing on, a pre-stamped chunk upload (`POST /api/v1/chunks/`) is also exempt when it presents an `X-Bandwidth-Credit-Token` whose balance covers its declared `Content-Length` (at least 1 byte without one), because that chunk is paid for from prepaid credit. Every other chunk upload counts against the global limit: no token, an unknown or rotated token, too little balance, and the free path (`X-Payment-Mode: free`). Each credit-token upload takes a slot in a separate per-IP budget of the same size before it runs and gives it back once billed; one that ends unbilled (refused, or not accepted by Bee) keeps it. So one address can have at most that many credit-token uploads in flight at once (#696).
 
 **With x402 enabled** the global limit still applies to every other route. Free-tier writes additionally meet the x402 free-tier limit (`X402_FREE_TIER_RATE_LIMIT`, default 3/min), and count against both. Callers sharing one IP (NAT, CI runners, a shared backend) share one budget.
 

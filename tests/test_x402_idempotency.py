@@ -22,6 +22,7 @@ from app.x402.idempotency import IdempotencyStore, auth_hash, entry_id
 from app.x402.middleware import X402Middleware
 from app.x402.ratelimit import reset_rate_limiter
 from app.x402.settlement import replay_guard, settle_payment
+from tests.test_alpha_notice import SETTING_CASES as ALPHA_CASES, SETTING_IDS as ALPHA_IDS
 
 ALICE = "0x" + "a1" * 20
 MALLORY = "0x" + "b2" * 20
@@ -298,7 +299,9 @@ def test_facilitator_payer_must_match_signer_for_keyed_requests(fac):
     fac.verify.side_effect = None
     fac.verify.return_value = VerifyResponse(isValid=True, payer=MALLORY)
     r = _post(TestClient(app))
-    assert r.status_code == 402 and fac.settle.await_count == 0
+    # 502 with no offer since #740 (was the 402 with accepts).
+    assert r.status_code == 502 and fac.settle.await_count == 0
+    assert r.json()["detail"]["code"] == "PAYMENT_FACILITATOR_PAYER_MISMATCH"
 
 
 def test_unreadable_state_fails_closed_without_overwriting(fac, tmp_path, monkeypatch):
@@ -377,6 +380,28 @@ def test_stored_results_survive_restart_and_expire(tmp_path, monkeypatch):
 
 def test_payer_match_is_case_insensitive():
     assert entry_id(ALICE.upper(), "post", "/p/", "k") == entry_id(ALICE, "POST", "/p", "k")
+
+
+
+@pytest.mark.parametrize("contact,terms", ALPHA_CASES, ids=ALPHA_IDS)
+def test_paid_not_delivered_messages_name_the_contact_not_a_refund(fac, monkeypatch, contact, terms):
+    """#686: the crash after payment (middleware) and the keyed retry after it."""
+    from tests.test_alpha_notice import check_message, configure
+    configure(monkeypatch, contact, terms)
+    app, bought = _app(fac)
+    c = TestClient(app, raise_server_exceptions=False)
+    first = _post(c, body={"depth": 17, "fail": "raise"})
+    assert first.status_code == 500
+    body = first.json()
+    assert set(body) == {"code", "message", "transaction", "x402_status"}
+    assert body["code"] == "DELIVERY_FAILED_AFTER_PAYMENT"
+    check_message(body["message"], contact, terms)
+    retry = _post(c, body={"depth": 17, "fail": "raise"})
+    assert retry.status_code == 409
+    detail = retry.json()["detail"]
+    assert detail["code"] == "IDEMPOTENCY_KEY_SETTLED_PENDING"
+    assert detail["x402_status"] == "settled_not_delivered"
+    check_message(detail["message"], contact, terms)
 
 
 def test_unknown_settlement_outcome_keeps_the_key(fac):
@@ -574,6 +599,34 @@ def test_credit_token_is_not_stored_and_replay_gets_the_current_one(fac, tmp_pat
     assert retry.json() == {"address": ALICE, "token": "tok-current"}
     # Looked up for the payer, with no rotation and no second top-up.
     issue.assert_called_with(ALICE)
+    assert bought == ["credit"] and fac.settle.await_count == 1
+
+
+@pytest.mark.parametrize("reported", [ALICE[2:], ALICE[2:].upper(), ALICE.upper().replace("0X", "0x")],
+                         ids=["no-0x", "no-0x-upper", "upper"])
+def test_credit_and_its_replay_use_one_account_whatever_the_payer_spelling(fac, tmp_path, monkeypatch, reported):
+    """#647: a facilitator payer in another spelling of the signer is accepted,
+    and the handler gets the canonical signer, the same account the
+    Idempotency-Key replay fills the token from. Before, the handler got the
+    facilitator's spelling (the ledger only lowercases: `a1…` and `0xa1…` were
+    two accounts)."""
+    import app.x402.idempotency as idem
+    from app.services.bandwidth_credit import bandwidth_credit_manager
+    store = IdempotencyStore(state_file=str(tmp_path / "idem.json"))
+    monkeypatch.setattr(idem, "idempotency_store", store)
+    accounts = []
+    monkeypatch.setattr(bandwidth_credit_manager, "issue_token",
+                        MagicMock(side_effect=lambda addr: accounts.append(addr) or "tok"))
+    fac.verify = AsyncMock(return_value=VerifyResponse(isValid=True, payer=reported))
+    app, bought = _app(fac)
+    c = TestClient(app)
+    first = _post(c, path="/api/v1/chunks/credit", body={})
+    assert first.status_code == 200, first.text
+    assert first.json()["address"] == ALICE
+    retry = _post(c, path="/api/v1/chunks/credit", body={})
+    assert retry.headers["Idempotent-Replayed"] == "true"
+    assert retry.json()["address"] == ALICE
+    assert accounts == [ALICE, ALICE]          # the credit and the replay: one account
     assert bought == ["credit"] and fac.settle.await_count == 1
 
 

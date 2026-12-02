@@ -70,8 +70,9 @@ def pool(monkeypatch, tmp_path):
     return pool_ep
 
 
-def _acquire(headers=None):
-    return TestClient(app).post("/api/v1/pool/acquire", json={"size": "small"}, headers=headers or {})
+def _acquire(headers=None, client=None):
+    return TestClient(app, **({"client": client} if client else {})).post(
+        "/api/v1/pool/acquire", json={"size": "small"}, headers=headers or {})
 
 
 def _only_changed(before, after):
@@ -214,7 +215,8 @@ class TestSeriesAndLabels:
 
         monkeypatch.setattr(settings, "POOL_DAILY_ALLOWANCES", f"{APP}=0")
         monkeypatch.setattr(settings, "POOL_DEFAULT_DAILY_ALLOWANCE", 0)
-        _acquire({"Origin": APP, "X-Forwarded-For": "203.0.113.7"})
+        # From a peer in TRUSTED_PROXY_CIDRS, so 203.0.113.7 is the caller (#723).
+        _acquire({"Origin": APP, "X-Forwarded-For": "203.0.113.7"}, client=("127.0.0.1", 50000))
 
         text = TestClient(app).get("/metrics").text
         lines = [l for l in text.splitlines() if l.startswith(METRIC + "{")]

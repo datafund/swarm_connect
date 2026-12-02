@@ -135,7 +135,7 @@ explicit opt-in, on separate switches:
 | `RUN_LIVE_TESTS=1` | run the live modules at all | off |
 | `GATEWAY_URL=...` | which gateway to talk to (both modules; `TEST_GATEWAY_URL` is a legacy alias) | staging (**never** production) |
 | `ALLOW_LIVE_STAMP_PURCHASE=1` | let a test have the gateway buy a postage batch (the integration fixture's fallback, and `test_free_tier_access`) | off |
-| `TEST_WALLET_PRIVATE_KEY=0x...` | run `test_payment_with_x402_client`, which **pays** from that wallet for a batch | unset |
+| `TEST_WALLET_PRIVATE_KEY` | run `test_payment_with_x402_client`, which **pays** from that wallet for a batch. Set it with `read -rs TEST_WALLET_PRIVATE_KEY && export TEST_WALLET_PRIVATE_KEY`, not on the command line, and use a separate wallet with a small balance | unset |
 
 The x402 payment and free-tier tests also read `GET /health` and skip unless the
 gateway reports x402 enabled (and the free tier, for the free-tier tests). With x402
@@ -146,6 +146,32 @@ RUN_LIVE_TESTS=1 pytest tests/test_integration_gateway.py -v -s          # stagi
 RUN_LIVE_TESTS=1 GATEWAY_URL=http://localhost:8000 pytest ... -v -s      # a local gateway
 ```
 
+`tests/test_collection_bee_roundtrip.py`, the collection round trip (#700), is
+opt-in on `RUN_BEE_COLLECTION_TEST=1`. It uploads tars through the gateway app (in
+process) to a real Bee node and downloads every file back by its path, the root
+with and without `index.html`, a directory index and an error document. It needs a
+Bee API URL and a usable postage batch; uploads are deferred, so one node without
+peers works. A local Bee 2.8.1 (arm64; `bee dev` no longer exists in 2.8.1):
+
+1. Run `ethersphere/bee-factory-blockchain:v2.8.1-arm64` (anvil) on a Docker
+   network with the alias `anvil`. Load its chain: send `anvil_loadState` with
+   the `state` value from `/anvil-state.json` in the image, then `evm_setTime`
+   (now) and `anvil_mine`.
+2. Copy `/home/bee/.bee` out of `ethersphere/bee-factory-queen:v2.8.1-arm64`, and
+   run `ethersphere/bee:2.8.1` on the same network with that directory mounted
+   and the queen image's command flags (`docker inspect` shows them; add
+   `--data-dir`). Publish the API port on `127.0.0.1` only, on a port nothing else
+   uses.
+3. Buy a depth-17 batch (`POST /stamps/10000000000/17`) and wait until
+   `GET /stamps/<id>` shows `usable: true`.
+
+```bash
+RUN_BEE_COLLECTION_TEST=1 BEE_COLLECTION_TEST_URL=http://127.0.0.1:<port>/ \
+  BEE_COLLECTION_TEST_STAMP=<batch id> pytest tests/test_collection_bee_roundtrip.py -s
+```
+
+Remove the containers afterwards.
+
 `tests/test_bee_keys_drill.py`, the Bee keystore restore drill (#494), is opt-in
 on its own switch, `RUN_BEE_DRILL=1`. It needs a local Docker daemon and the `age`
 CLI. It uses only a throwaway identity, runs every Bee container with `--network
@@ -154,6 +180,23 @@ in `tests/test_backup_bee_keys.py` and run by default.
 
 ```bash
 RUN_BEE_DRILL=1 pytest tests/test_bee_keys_drill.py -s
+```
+
+`tests/test_backup_s3_minio.py`, the S3 off-host copy of `backup_state.sh`
+against a real object store (#493), is opt-in on `RUN_S3_BACKUP_TEST=1`. It
+needs a local Docker daemon. It builds a small runner image (Debian with `age`,
+plus the pinned rclone binary copied from the `rclone/rclone` image), then runs
+MinIO and the runner on a `docker network create --internal` network that
+reaches nothing else. It covers success with a full restore (checksum, `age -d`,
+unpack, compare), wrong credentials and an unreachable endpoint. The MinIO image
+is `bitnamilegacy/minio`, pinned by digest: MinIO's own images
+(`minio/minio`, `quay.io/minio/minio`) could no longer be pulled when this was
+checked on 2026-11-06. Every image is pinned by digest and runs natively on
+amd64 or arm64. The hermetic checks of the same script, with stand-in binaries,
+are in `tests/test_backup_state.py` and run by default.
+
+```bash
+RUN_S3_BACKUP_TEST=1 pytest tests/test_backup_s3_minio.py -s
 ```
 
 ### Why staging, and why not the branch you are on

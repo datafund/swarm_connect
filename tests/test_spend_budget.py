@@ -361,7 +361,8 @@ class TestPaidCallersBypass:
             def __init__(self):
                 self.state = SimpleNamespace(x402_mode="paid")
                 self.headers = {"X-Forwarded-For": "1.2.3.4"}
-                self.client = None
+                # A peer in TRUSTED_PROXY_CIDRS, so 1.2.3.4 is the caller (#723).
+                self.client = SimpleNamespace(host="127.0.0.1")
 
         with pytest.raises(HTTPException) as e:
             stamps_ep._enforce_spend_limits(_Req(), 0.5, "stamp purchase")
@@ -840,6 +841,7 @@ class TestCeilingOnEveryPath:
         with patch("app.services.swarm_api.get_chainstate", new=AsyncMock(return_value=CHAINSTATE)), \
              patch.object(type(chain), "is_configured", new=property(lambda self: True)), \
              patch.object(chain, "preflight", new=AsyncMock(return_value={"is_critical": False, "warnings": []})), \
+             patch.object(chain, "check_signer_available", new=AsyncMock(return_value=None)), \
              patch.object(chain, "create_batch", new=AsyncMock()) as create:
             r = TestClient(app).post("/api/v1/stamps/for-owner", json={
                 "owner": "0x" + "1" * 40, "depth": 17, "duration_hours": 24})
@@ -873,7 +875,7 @@ class TestClassification:
 
 
 class TestForOwnerRelease:
-    def _call(self, monkeypatch, error):
+    def _call(self, monkeypatch, error, check_error=None):
         from app.api.endpoints import stamps_for_owner as ep
         monkeypatch.setattr(settings, "STAMP_PURCHASE_FOR_OTHERS_ENABLED", True)
         monkeypatch.setattr(settings, "STAMP_FOR_OTHERS_REQUIRE_WHITELIST", False)
@@ -883,6 +885,7 @@ class TestForOwnerRelease:
         with patch("app.services.swarm_api.get_chainstate", new=AsyncMock(return_value=CHAINSTATE)), \
              patch.object(type(chain), "is_configured", new=property(lambda self: True)), \
              patch.object(chain, "preflight", new=AsyncMock(return_value={"is_critical": False, "warnings": []})), \
+             patch.object(chain, "check_signer_available", new=AsyncMock(side_effect=check_error)), \
              patch.object(chain, "create_batch", new=AsyncMock(side_effect=error)):
             return TestClient(app, raise_server_exceptions=False).post("/api/v1/stamps/for-owner", json={
                 "owner": "0x" + "1" * 40, "depth": 17, "duration_hours": 24})
@@ -890,6 +893,20 @@ class TestForOwnerRelease:
     def test_a_gnosis_error_gives_the_hold_back(self, tracker, monkeypatch):
         from app.services.gnosis_chain import GnosisChainError
         assert self._call(monkeypatch, GnosisChainError("reverted")).status_code == 502
+        assert tracker.snapshot()["gateway_spent"] == 0.0
+
+    def test_a_busy_signer_gives_the_hold_back(self, tracker, monkeypatch):
+        """SignerBusy sends nothing, so no BZZ moved (#692). The hold used to
+        stay on the day's counter until midnight."""
+        from app.services.gnosis_chain import SignerBusy
+        assert self._call(monkeypatch, SignerBusy("busy")).status_code == 503
+        assert tracker.snapshot()["gateway_spent"] == 0.0
+
+    def test_a_busy_signer_before_payment_gives_the_hold_back(self, tracker, monkeypatch):
+        from app.services.gnosis_chain import SignerBusy, SignerStateUnavailable
+        assert self._call(monkeypatch, None, check_error=SignerBusy("busy")).status_code == 503
+        assert tracker.snapshot()["gateway_spent"] == 0.0
+        assert self._call(monkeypatch, None, check_error=SignerStateUnavailable("rpc")).status_code == 503
         assert tracker.snapshot()["gateway_spent"] == 0.0
 
     def test_an_uncertain_error_keeps_the_hold(self, tracker, monkeypatch):
@@ -1141,6 +1158,7 @@ class TestResetsAtInRefusalResponses:
         with patch("app.services.swarm_api.get_chainstate", new=AsyncMock(return_value=CHAINSTATE)), \
              patch.object(type(chain), "is_configured", new=property(lambda self: True)), \
              patch.object(chain, "preflight", new=AsyncMock(return_value={"is_critical": False, "warnings": []})), \
+             patch.object(chain, "check_signer_available", new=AsyncMock(return_value=None)), \
              patch.object(chain, "create_batch", new=AsyncMock()) as create:
             r = TestClient(app).post("/api/v1/stamps/for-owner", json={
                 "owner": "0x" + "1" * 40, "depth": 17, "duration_hours": 24})

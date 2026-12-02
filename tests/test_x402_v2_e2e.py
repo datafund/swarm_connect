@@ -12,12 +12,15 @@ settings ever changes (another field, other token metadata), the payment must
 be signed again for the new offer: regenerate the fixtures as
 tests/fixtures/x402_v2/README.md says, from the gateway's PAYMENT-REQUIRED.
 
-The clock does not matter. The fixture's validBefore is a fixed time set
-when it was recorded, but the gateway checks no validity window itself
-(nothing in app/ reads validAfter or validBefore): that is the
-facilitator's job, and the facilitator is mocked here. A test below pins
-that, so a future expiry check in the gateway would fail it loudly rather
-than make this test depend on the date.
+The date does not matter. The fixture's validBefore is a fixed time set
+when it was recorded, and the gateway checks the validity window itself
+(#646, app.x402.dependency._authorization_window_refusal, which reads the
+clock through dependency._now). The driver sets that clock to the payment's
+signing time (validBefore minus maxTimeoutSeconds), so the payment is as
+fresh as when it was recorded. A test below pins that the window is read in
+that one place only and that the driver sets the clock, so another clock or
+another window check would fail it loudly rather than make this test depend
+on the date.
 
 The real app is built in a subprocess (tests/x402_v2_e2e_driver.py), because
 app.main attaches the payment dependencies at import time. Only the
@@ -131,7 +134,15 @@ def test_the_same_signature_again_is_refused_unpaid(run):
 
 
 def test_the_gateway_checks_no_validity_window_itself():
-    """Why the recorded validBefore cannot make this test depend on the date."""
+    """Why the recorded validBefore cannot make this test depend on the date.
+
+    Before #646 this pinned that no code in app/ read the window at all. The
+    gateway now checks it in one function, on the clock dependency._now; the
+    driver fixes that clock to the recorded payment's signing time. Pinned:
+    no other code reads the window, the check reads no other clock, and the
+    driver patches that clock to the signing time. (The name is kept so the
+    history of this pin stays findable.)"""
+    import ast
     hits = []
     for path in (REPO / "app").rglob("*.py"):
         text = path.read_text()
@@ -139,5 +150,22 @@ def test_the_gateway_checks_no_validity_window_itself():
             for line in text.splitlines():
                 if name in line and not path.name.startswith("models_v"):
                     hits.append((path.name, line.strip()))
-    # Only advice text to clients mentions validBefore; no code compares it.
-    assert all("validBefore" in line and ("wait" in line or "passed" in line) for _, line in hits), hits
+    code_hits = [(f, line) for f, line in hits
+                 if not ("validBefore" in line and ("wait" in line or "passed" in line))]
+    # Every other mention is advice text to clients; code reads it only in the window check.
+    source = (REPO / "app" / "x402" / "dependency.py").read_text()
+    tree = ast.parse(source)
+    check = next(n for n in ast.walk(tree)
+                 if isinstance(n, ast.FunctionDef) and n.name == "_authorization_window_refusal")
+    check_src = ast.get_source_segment(source, check)
+    now_doc = ast.get_docstring(next(n for n in ast.walk(tree)
+                                     if isinstance(n, ast.FunctionDef) and n.name == "_now"))
+    for f, line in code_hits:
+        assert f == "dependency.py", (f, line)
+        assert line in check_src or line.startswith("#") or line.strip('"') == now_doc, line
+    assert "_now()" in check_src and "time.time" not in check_src
+    assert any(f == "dependency.py" for f, _ in code_hits)
+    driver = (REPO / "tests" / "x402_v2_e2e_driver.py").read_text()
+    assert 'patch("app.x402.dependency._now", return_value=SIGNED_AT)' in driver
+    assert 'SIGNED_AT = int(_SIGNED["payload"]["authorization"]["validBefore"]) - ' \
+           'int(_SIGNED["accepted"]["maxTimeoutSeconds"])' in driver

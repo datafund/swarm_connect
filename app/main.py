@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from app.core.config import settings
+from app.core.config import is_testnet_network, settings
 from app.core.version import VERSION
 from app.api.endpoints import stamps, data, wallet, pool, notary, chunks, debug, stamps_for_owner, pricing
 from fastapi.encoders import jsonable_encoder
@@ -57,11 +57,11 @@ async def lifespan(app: FastAPI):
     stamp_ownership_manager.load_on_startup()
     logger.info("Stamp ownership registry loaded")
 
-    # Load bandwidth credit ledger so prepaid balances survive restarts
-    if settings.CHUNK_UPLOAD_ENABLED:
-        from app.services.bandwidth_credit import bandwidth_credit_manager
-        bandwidth_credit_manager.load_on_startup()
-        logger.info("Bandwidth credit ledger loaded")
+    # Load bandwidth credit ledger so prepaid balances survive restarts. Loaded
+    # with chunk upload off too: a replayed credit top-up can still write it.
+    from app.services.bandwidth_credit import bandwidth_credit_manager
+    bandwidth_credit_manager.load_on_startup()
+    logger.info("Bandwidth credit ledger loaded")
 
     # Start stamp pool background task if enabled
     if settings.STAMP_POOL_ENABLED:
@@ -133,10 +133,45 @@ async def lifespan(app: FastAPI):
     await close_client()
 
 
+# Network labels for the /docs description (#687); other networks show their id.
+_NETWORK_LABELS = {
+    "base": "Base mainnet", "base-mainnet": "Base mainnet", "eip155:8453": "Base mainnet",
+    "base-sepolia": "Base Sepolia", "eip155:84532": "Base Sepolia",
+}
+
+
+def build_api_description() -> str:
+    """The /docs description: alpha, and whether payments here are real money (#687).
+
+    From the configured x402 network: on a mainnet, payments are real USDC;
+    on a test network, test USDC with no real value. Links the alpha notice
+    (TERMS_URL) and the feedback contact (SUPPORT_CONTACT) when they are set.
+    """
+    parts = ["**Alpha software.**"]
+    if settings.X402_ENABLED:
+        network = (settings.X402_NETWORK or "").strip()
+        label = _NETWORK_LABELS.get(network.lower(), network or "an unknown network")
+        if is_testnet_network(network):
+            parts.append(f"Payments on this gateway use {label} test USDC, no real value.")
+        else:
+            parts.append(f"Payments on this gateway are real USDC on {label}; there are no "
+                         "guarantees, and refunds should not be expected. Spend small amounts, "
+                         "set a per-payment cap in your client, and test on the staging gateway "
+                         "or the free tier first.")
+    terms = (settings.TERMS_URL or "").strip()
+    contact = (settings.SUPPORT_CONTACT or "").strip()
+    if terms:
+        parts.append(f"Alpha notice: {terms}")
+    if contact:
+        parts.append(f"Feedback and problem reports: {contact}")
+    return "\n\n".join(parts)
+
+
 app = FastAPI(
     # "(alpha)" marks the API docs page (/docs) and the OpenAPI title as alpha
     # software; the "/" welcome message keeps the plain project name.
     title=f"{settings.PROJECT_NAME} (alpha)",
+    description=build_api_description(),
     version=VERSION,
     openapi_url=f"{settings.API_V1_STR}/openapi.json",  # Standard location for OpenAPI spec
     lifespan=lifespan
@@ -205,10 +240,10 @@ async def validation_exception_handler(request, exc: RequestValidationError):
     )
 
 
-# Add JSON body size and depth limiting (protects against nested-JSON DoS)
+# Add request body size limiting (every Content-Type, #717) and JSON depth limiting
 from app.middleware.body_limit import BodyLimitMiddleware
 app.add_middleware(BodyLimitMiddleware)
-logger.info(f"JSON body limits enabled: max {settings.MAX_JSON_BODY_BYTES} bytes, max depth {settings.MAX_JSON_DEPTH}")
+logger.info(f"Request body limits enabled: max {settings.MAX_JSON_BODY_BYTES} bytes, max depth {settings.MAX_JSON_DEPTH}")
 
 # Global per-IP rate limiting, whether or not x402 is enabled (#352).
 #
@@ -349,6 +384,9 @@ app.include_router(pricing.router, prefix=f"{settings.API_V1_STR}", tags=["prici
 # Shown in OpenAPI (#602): the x402 block, present only when payments are enabled.
 _HEALTH_X402_EXAMPLE = {
     "status": "ok",
+    # Both null when not configured (#686).
+    "terms_url": "https://example.org/alpha-notice",
+    "support_contact": "support@example.org",
     "x402": {
         "enabled": True,
         "versions": [1],
@@ -370,6 +408,9 @@ async def read_root():
     **Response fields**:
     - `status`: "ok" | "degraded" | "critical"
     - `message`: Gateway name
+    - `terms_url`: where the alpha notice is published (`TERMS_URL`), or null
+    - `support_contact`: feedback and problem-report contact (`SUPPORT_CONTACT`),
+      not a refund channel, or null
     - `version`: gateway build
     - `uptime_seconds`: seconds since this process started — a drop means it was
       restarted or redeployed
@@ -411,7 +452,8 @@ async def read_root():
     2. Add header `X-Payment-Mode: free` to all POST requests
     3. Acquire a stamp: `POST /api/v1/pool/acquire`
     4. Upload data: `POST /api/v1/data/?stamp_id=...`
-    5. Download data: `GET /api/v1/data/{reference}` (always free, no headers needed)
+    5. Download data: `GET /api/v1/data/{reference}` (always free, no headers needed);
+       a file of a collection: `GET /api/v1/data/{reference}/{path}`
     """
     logger.debug("Health check endpoint accessed.")
 
@@ -444,7 +486,9 @@ def build_health_response(snapshot) -> dict:
         "message": f"Welcome to {settings.PROJECT_NAME}",
         # What a paid request buys, what happens on failure, and that data
         # lives only as long as its stamp (#383).
-        "terms_url": settings.TERMS_URL or None,
+        "terms_url": (settings.TERMS_URL or "").strip() or None,
+        # Feedback and problem reports (#686); not a refund channel.
+        "support_contact": (settings.SUPPORT_CONTACT or "").strip() or None,
         # Build and process age. Both were previously only readable from /metrics,
         # which is not public any more (#188) — and they are the two fields an
         # external checker needs to tell whether the gateway was redeployed or

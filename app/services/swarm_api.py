@@ -5,8 +5,8 @@ import time
 import httpx2
 import logging
 import sys
-from typing import List, Dict, Any, Optional
-from urllib.parse import urljoin
+from typing import Iterable, List, Dict, Any, NamedTuple, Optional, Tuple
+from urllib.parse import quote, urljoin
 
 from app.core.config import settings
 from app.services.http_client import exc_text, get_client
@@ -42,6 +42,14 @@ def coerce_int(value, default: int = 0) -> int:
         return default
 
 
+class BeeResponseError(ValueError):
+    """Bee answered 2xx with a body of an unexpected shape.
+
+    A failed read of Bee, not a fault in the caller's request. It is a
+    ValueError so that existing `except ValueError` handlers still catch it.
+    """
+
+
 def _record_bee_error(endpoint: str):
     """Increment Bee API error counter for the given endpoint.
 
@@ -63,10 +71,10 @@ async def get_all_stamps() -> List[Dict[str, Any]]:
 
     Returns:
         A list of dictionaries, each representing a stamp batch.
-        Returns an empty list if the request fails or no stamps are found.
 
     Raises:
         httpx2.HTTPError: If the HTTP request to the Swarm API fails.
+        BeeResponseError: If the body is not JSON, or not a list or {"batches": [...]}.
     """
     api_url = urljoin(str(settings.SWARM_BEE_API_URL), "batches")
     try:
@@ -74,22 +82,22 @@ async def get_all_stamps() -> List[Dict[str, Any]]:
         response = await client.get(api_url, timeout=10)
         response.raise_for_status()
 
-        data = response.json()
-        if isinstance(data, dict) and "batches" in data:
-            # Handle potential API structure variations, ensure it's a list
-            batches = data.get("batches")
-            if isinstance(batches, list):
-                 return batches
-            else:
-                logger.warning(f"Swarm API response 'batches' field is not a list: {type(batches)}")
-                return []
-        elif isinstance(data, list):
-             # Handle case where API directly returns a list
-             return data
-        else:
-             logger.warning(f"Unexpected data structure from Swarm API: {type(data)}")
-             return []
+        try:
+            data = response.json()
+        except ValueError as e:
+            raise BeeResponseError("Swarm API /batches response is not JSON") from e
+        # A body of any other shape is a failed read, not an empty node: read
+        # as [], it told the pool every batch it holds had gone.
+        if isinstance(data, dict) and isinstance(data.get("batches"), list):
+            return data["batches"]
+        if isinstance(data, list):
+            return data
+        raise BeeResponseError(f"Unexpected /batches response shape from Swarm API: {type(data).__name__}")
 
+    except BeeResponseError as e:
+        _record_bee_error("batches")
+        logger.error(f"Error fetching stamps from Swarm API ({api_url}): {exc_text(e)}")
+        raise
 
     except httpx2.HTTPError as e:
         _record_bee_error("batches")
@@ -573,6 +581,7 @@ async def get_all_stamps_processed() -> List[Dict[str, Any]]:
 
     Raises:
         httpx2.HTTPError: If the HTTP request to the Swarm API fails.
+        BeeResponseError: If the /batches body is not JSON, or not a list or {"batches": [...]}.
     """
     # Get stamps data from both endpoints in parallel
     global_stamps, local_stamps = await asyncio.gather(
@@ -886,6 +895,64 @@ class DownloadTooLargeError(Exception):
         self.limit_bytes = limit_bytes
 
 
+class CollectionPathNotFound(FileNotFoundError):
+    """Bee found the collection but no file at the requested path (#700).
+
+    Bee answers 404 `path address not found` only when it could read the
+    manifest and the path is not in it. Every other 404 (a reference that does
+    not exist, or one that is not a collection) stays a plain FileNotFoundError.
+    """
+
+
+async def _fetch_bzz(api_url: str, reference: str) -> Tuple[bytes, "httpx2.Headers"]:
+    """GET a bzz URL with the download size limit and deadline.
+
+    Streams the body and stops once it exceeds MAX_DOWNLOAD_SIZE_MB, so an
+    arbitrarily large reference cannot be pulled into memory (#353). One
+    deadline (DOWNLOAD_TIMEOUT_SECONDS) covers the whole transfer.
+
+    Returns the body and Bee's response headers.
+    """
+    limit = settings.MAX_DOWNLOAD_SIZE_MB * 1024 * 1024
+
+    async def fetch() -> Tuple[bytes, "httpx2.Headers"]:
+        client = get_client()
+        # identity: the limit must apply to the bytes held in memory, and a
+        # compressed response would be inflated chunk by chunk before counting.
+        async with client.stream("GET", api_url, timeout=60,
+                                 headers={"Accept-Encoding": "identity"}) as response:
+            if response.status_code == 404:
+                # Bee's 404 body is small JSON; read at most a little of it.
+                text = b""
+                async for chunk in response.aiter_bytes():
+                    text += chunk
+                    if len(text) > 4096:
+                        break
+                if b"path address not found" in text:
+                    raise CollectionPathNotFound(f"No file at that path in collection {reference}")
+                raise FileNotFoundError(f"Data not found on Swarm at reference {reference}")
+            response.raise_for_status()
+
+            declared = response.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > limit:
+                raise DownloadTooLargeError(limit)
+
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > limit:
+                    raise DownloadTooLargeError(limit)
+                body += chunk
+            return bytes(body), response.headers
+
+    try:
+        # One deadline for the whole transfer: httpx2 timeouts apply per read.
+        return await asyncio.wait_for(fetch(), timeout=settings.DOWNLOAD_TIMEOUT_SECONDS)
+    except httpx2.HTTPError as e:
+        _record_bee_error("download")
+        logger.error(f"Error downloading data from Swarm API ({api_url}): {exc_text(e)}")
+        raise
+
+
 async def download_data_from_swarm(reference: str) -> bytes:
     """
     Downloads data from the Swarm network using a reference hash.
@@ -905,39 +972,41 @@ async def download_data_from_swarm(reference: str) -> bytes:
         DownloadTooLargeError: If the content exceeds the download limit
     """
     api_url = urljoin(str(settings.SWARM_BEE_API_URL), f"bzz/{reference.lower()}")
-    limit = settings.MAX_DOWNLOAD_SIZE_MB * 1024 * 1024
+    content, _ = await _fetch_bzz(api_url, reference)
+    logger.info(f"Successfully downloaded {len(content)} bytes from Swarm reference: {reference}")
+    return content
 
-    async def fetch() -> bytes:
-        client = get_client()
-        # identity: the limit must apply to the bytes held in memory, and a
-        # compressed response would be inflated chunk by chunk before counting.
-        async with client.stream("GET", api_url, timeout=60,
-                                 headers={"Accept-Encoding": "identity"}) as response:
-            if response.status_code == 404:
-                raise FileNotFoundError(f"Data not found on Swarm at reference {reference}")
-            response.raise_for_status()
 
-            declared = response.headers.get("content-length")
-            if declared and declared.isdigit() and int(declared) > limit:
-                raise DownloadTooLargeError(limit)
+class CollectionFile(NamedTuple):
+    content: bytes
+    content_type: Optional[str]          # Bee's Content-Type, as sent (may be empty)
+    content_disposition: Optional[str]   # Bee's Content-Disposition, as sent
 
-            body = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(body) + len(chunk) > limit:
-                    raise DownloadTooLargeError(limit)
-                body += chunk
-            return bytes(body)
 
-    try:
-        # One deadline for the whole transfer: httpx2 timeouts apply per read.
-        content = await asyncio.wait_for(fetch(), timeout=settings.DOWNLOAD_TIMEOUT_SECONDS)
-        logger.info(f"Successfully downloaded {len(content)} bytes from Swarm reference: {reference}")
-        return content
+async def download_collection_file(reference: str, segments: List[str],
+                                   directory: bool = False) -> CollectionFile:
+    """Download one file of a collection: Bee's `bzz/{reference}/{path}` (#700).
 
-    except httpx2.HTTPError as e:
-        _record_bee_error("download")
-        logger.error(f"Error downloading data from Swarm API ({api_url}): {exc_text(e)}")
-        raise
+    `segments` are the path's segments, already validated by the caller; each
+    is percent-encoded here, so a name with spaces, `#`, `?` or `%` reaches Bee
+    as that name. `directory=True` keeps a trailing slash, which makes Bee
+    serve that directory's index document (measured on Bee 2.8.1: Bee applies
+    the collection's index document to every directory).
+
+    Same size limit and deadline as download_data_from_swarm.
+
+    Raises:
+        CollectionPathNotFound: the collection has no file at that path
+        FileNotFoundError: any other 404 (unknown reference, not a collection)
+        DownloadTooLargeError, httpx2.HTTPError, asyncio.TimeoutError
+    """
+    path = "/".join(quote(s, safe="") for s in segments)
+    if directory:
+        path += "/"
+    api_url = urljoin(str(settings.SWARM_BEE_API_URL), f"bzz/{reference.lower()}/{path}")
+    content, headers = await _fetch_bzz(api_url, reference)
+    logger.info(f"Downloaded {len(content)} bytes from collection {reference}")
+    return CollectionFile(content, headers.get("content-type"), headers.get("content-disposition"))
 
 
 # Short cache so frequent /health calls don't hammer the Bee node.
@@ -1453,50 +1522,233 @@ async def check_sufficient_funds(required_plur: int) -> Dict[str, Any]:
     }
 
 
-def validate_tar(tar_bytes: bytes) -> None:
-    """
-    Validates that the provided bytes are a valid TAR archive with at least one file.
+# Leading bytes of the compressed formats tarfile's 'r:*' used to unpack. Only
+# consulted after the archive failed to parse as a plain tar, so a plain tar
+# whose first file happens to be called "BZh..." is never mistaken for one.
+_COMPRESSED_MAGIC = (
+    (b"\x1f\x8b", "gzip"),
+    (b"BZh", "bzip2"),
+    (b"\xfd7zXZ\x00", "xz"),
+    (b"\x28\xb5\x2f\xfd", "zstd"),
+)
 
-    Args:
-        tar_bytes: The TAR archive data as bytes
 
-    Raises:
-        ValueError: If the TAR is invalid, corrupt, or contains no files
-    """
+class TarRefused(ValueError):
+    """The manifest archive was refused. `code` is None for the two refusals
+    that predate #694, which keep their plain-text `detail`."""
+
+    def __init__(self, message: str, code: Optional[str] = None, status: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status = status
+
+
+# Extension headers allowed in front of one entry. GNU tar writes at most two
+# (a long name and a long link name), a PAX writer one.
+_MAX_EXTENSION_HEADERS_PER_ENTRY = 4
+# One global PAX header of at most this many bytes is accepted per archive.
+# git archive writes one (52 bytes, the commit id); GNU tar, bsdtar and
+# Python's tarfile write none unless asked to.
+_MAX_GLOBAL_HEADER_BYTES = 512
+
+
+def _bounded_tarinfo(max_extended_header_bytes: int):
+    """A TarInfo subclass that refuses what tarfile would otherwise read
+    without a bound (#694). Its methods are tarfile's own hooks for each
+    header type (CPython 3.12): _proc_member dispatches, _proc_pax reads PAX
+    extended ('x', Solaris 'X') and global ('g') headers, _proc_gnulong reads
+    GNU long names and long link names ('L', 'K'), _proc_sparse and the
+    _proc_gnusparse_* methods read sparse maps.
+
+    tarfile copies a global PAX header into every later entry, so its cost
+    multiplies by the entry count: only one is accepted, of at most
+    _MAX_GLOBAL_HEADER_BYTES. One class per call, so the counters belong to
+    one archive."""
     import tarfile
-    import io
 
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode='r:*') as tar:
-            has_files = any(member.isfile() for member in tar.getmembers())
-            if not has_files:
-                raise ValueError("TAR archive contains no files")
-    except tarfile.TarError as e:
-        raise ValueError(f"Invalid TAR archive: {e}")
+    extension_types = (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.XGLTYPE,
+                       tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+
+    def refuse(message):
+        raise TarRefused(message, code="TAR_EXTENDED_HEADER_REFUSED")
+
+    class BoundedTarInfo(tarfile.TarInfo):
+        chain = 0          # extension headers read since the last complete entry
+        global_headers = 0
+
+        def _proc_member(self, tarfile_):
+            if self.type in extension_types:
+                if self.type == tarfile.XGLTYPE:
+                    BoundedTarInfo.global_headers += 1
+                    if (BoundedTarInfo.global_headers > 1
+                            or self.size > _MAX_GLOBAL_HEADER_BYTES):
+                        refuse(f"A TAR archive may carry one global PAX header of at most "
+                               f"{_MAX_GLOBAL_HEADER_BYTES} bytes.")
+                if self.size > max_extended_header_bytes:
+                    refuse(f"A TAR extended header is larger than "
+                           f"{max_extended_header_bytes} bytes.")
+                BoundedTarInfo.chain += 1
+                if BoundedTarInfo.chain > _MAX_EXTENSION_HEADERS_PER_ENTRY:
+                    refuse(f"A TAR entry has more than "
+                           f"{_MAX_EXTENSION_HEADERS_PER_ENTRY} extended headers.")
+            return super()._proc_member(tarfile_)
+
+        def _proc_sparse(self, tarfile_):
+            refuse("Sparse TAR entries are not accepted.")
+
+        def _proc_gnusparse_00(self, *args):
+            refuse("Sparse TAR entries are not accepted.")
+
+        def _proc_gnusparse_01(self, *args):
+            refuse("Sparse TAR entries are not accepted.")
+
+        def _proc_gnusparse_10(self, *args):
+            refuse("Sparse TAR entries are not accepted.")
+
+    return BoundedTarInfo
 
 
-def count_tar_files(tar_bytes: bytes) -> int:
+class TarSummary(NamedTuple):
+    """What inspect_tar learned in its one pass."""
+    file_count: int
+    # The `wanted` paths that name a regular file in the archive.
+    found: frozenset = frozenset()
+
+
+def collection_path(member_name: str) -> str:
+    """The path Bee stores a tar entry under in a collection.
+
+    Bee 2.8.1 cleans each entry name like Go's filepath.Clean, so
+    `./index.html` is stored as `index.html` (measured, #700) and
+    `a//b/../index.html` as `a/index.html`. An entry whose name starts with `/` keeps it, and Bee
+    serves no path for it (measured), so it never matches a wanted name.
     """
-    Counts the number of files in a TAR archive.
+    import posixpath
+    cleaned = posixpath.normpath(member_name)
+    if cleaned.startswith("//"):
+        cleaned = "/" + cleaned.lstrip("/")
+    return cleaned
 
-    Args:
-        tar_bytes: The TAR archive data as bytes
+
+def inspect_tar(
+    tar_bytes: bytes,
+    max_members: Optional[int] = None,
+    max_path_bytes: Optional[int] = None,
+    max_path_depth: Optional[int] = None,
+    max_extended_header_bytes: Optional[int] = None,
+    wanted: Iterable[str] = (),
+) -> TarSummary:
+    """Validate a manifest TAR archive in one streaming pass and count its files.
+
+    Only an uncompressed tar is accepted (#694). With tarfile's 'r:*' a small
+    gzip or xz archive could unpack to millions of entries, and getmembers()
+    held them all: a 300 KB upload took the gateway down before payment. Bee's
+    collection upload reads the body with Go's archive/tar and does not
+    decompress it, so a compressed archive is not a collection Bee can read.
+
+    Entries are read one at a time with next(), nothing is kept between them
+    (tarfile's member list is cleared), and the pass stops at the first one
+    over a limit. Entry data is never read. Extension headers are bounded by
+    _bounded_tarinfo: no global PAX header, no sparse entries, each extended
+    header at most max_extended_header_bytes, at most a few per entry.
+
+    `wanted` are collection paths (index and error documents, #700) to look
+    for: the result's `found` holds those that name a regular file, the only
+    kind Bee stores. Only the wanted set is kept, never the member names.
+
+    Synchronous and CPU-bound: call it off the event loop.
 
     Returns:
-        The number of files in the archive
-    """
-    import tarfile
-    import io
+        TarSummary: the number of regular files, and the wanted paths found.
 
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode='r:*') as tar:
-        return sum(1 for member in tar.getmembers() if member.isfile())
+    Raises:
+        TarRefused: compressed, not a tar, no files, a refused extension
+            header, or over a limit.
+    """
+    import io
+    import tarfile
+
+    if max_members is None:
+        max_members = settings.MANIFEST_MAX_MEMBERS
+    if max_path_bytes is None:
+        max_path_bytes = settings.MANIFEST_MAX_PATH_BYTES
+    if max_path_depth is None:
+        max_path_depth = settings.MANIFEST_MAX_PATH_DEPTH
+    if max_extended_header_bytes is None:
+        max_extended_header_bytes = settings.MANIFEST_MAX_EXTENDED_HEADER_BYTES
+    bounded = _bounded_tarinfo(max_extended_header_bytes)
+    wanted = frozenset(wanted)
+    found = set()
+
+    members = 0
+    files = 0
+    content_bytes = 0
+    try:
+        # 'r:' is a plain tar only; it never decompresses.
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:", tarinfo=bounded) as tar:
+            while True:
+                member = tar.next()
+                # next() keeps every entry in tar.members; nothing here needs them.
+                tar.members.clear()
+                bounded.chain = 0
+                if member is None:
+                    break
+                members += 1
+                if members > max_members:
+                    raise TarRefused(
+                        f"TAR archive has more than {max_members} entries.",
+                        code="TAR_TOO_MANY_ENTRIES",
+                    )
+                path_bytes = len(member.name.encode("utf-8", "surrogateescape"))
+                if path_bytes > max_path_bytes:
+                    raise TarRefused(
+                        f"A TAR entry path is longer than {max_path_bytes} bytes.",
+                        code="TAR_PATH_TOO_LONG",
+                    )
+                depth = len([p for p in member.name.split("/") if p])
+                if depth > max_path_depth:
+                    raise TarRefused(
+                        f"A TAR entry path is deeper than {max_path_depth} levels.",
+                        code="TAR_PATH_TOO_DEEP",
+                    )
+                if member.isfile():
+                    files += 1
+                    if wanted:
+                        name = collection_path(member.name)
+                        if name in wanted:
+                            found.add(name)
+                    # A plain tar holds its content, so the sizes can only add
+                    # up to more than the upload when a header declares a size
+                    # the archive does not carry (a PAX "size" record, say).
+                    content_bytes += member.size
+                    if content_bytes > len(tar_bytes):
+                        raise TarRefused(
+                            "TAR entries declare more content than the archive holds.",
+                            code="TAR_CONTENT_TOO_LARGE",
+                        )
+    except tarfile.TarError as e:
+        if members == 0:
+            for magic, kind in _COMPRESSED_MAGIC:
+                if tar_bytes.startswith(magic):
+                    raise TarRefused(
+                        f"Compressed TAR archives ({kind}) are not accepted. "
+                        "Upload an uncompressed tar (tar -cf).",
+                        code="TAR_COMPRESSED",
+                    ) from None
+        raise TarRefused(f"Invalid TAR archive: {e}") from None
+    if files == 0:
+        raise TarRefused("TAR archive contains no files")
+    return TarSummary(files, frozenset(found))
 
 
 async def upload_collection_to_swarm(
     tar_data: bytes,
     stamp_id: str,
     deferred: bool = False,
-    redundancy_level: Optional[int] = None
+    redundancy_level: Optional[int] = None,
+    index_document: Optional[str] = None,
+    error_document: Optional[str] = None,
 ) -> str:
     """
     Uploads a TAR archive as a collection/manifest to the Swarm network.
@@ -1512,6 +1764,10 @@ async def upload_collection_to_swarm(
                   upload mode (chunks uploaded directly to network, ensuring immediate availability).
         redundancy_level: Erasure coding level (0-4). If None, uses DEFAULT_REDUNDANCY_LEVEL (2).
                          0=none, 1=medium, 2=strong, 3=insane, 4=paranoid
+        index_document: Sent as Swarm-Index-Document when set (#700): Bee serves
+                        it for the collection root and for every directory.
+        error_document: Sent as Swarm-Error-Document when set: Bee serves it,
+                        with status 200, for a path the collection lacks.
 
     Returns:
         The Swarm manifest reference hash
@@ -1532,6 +1788,10 @@ async def upload_collection_to_swarm(
         "Swarm-Redundancy-Level": str(effective_redundancy),
         "Swarm-Deferred-Upload": str(deferred).lower()
     }
+    if index_document:
+        headers["Swarm-Index-Document"] = index_document
+    if error_document:
+        headers["Swarm-Error-Document"] = error_document
 
     try:
         # Use longer timeout for collections (may contain many files)

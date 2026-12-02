@@ -28,6 +28,8 @@ from app.x402.facilitator_client import FacilitatorClient
 from app.x402.encoding import safe_base64_decode, safe_base64_encode
 
 from app.core.config import settings
+from app.core.log_text import audit_text, one_line
+from app.core.support import report_advice
 from app.x402.ratelimit import get_rate_limit_headers
 from app.x402.networks import to_caip2, to_v1
 from app.services.metrics import x402_settlements_total
@@ -162,8 +164,9 @@ def create_payment_requirements(
         pay_to = "0x0000000000000000000000000000000000000000"
 
     # USDC has 6 decimals, so $1.00 = 1,000,000 smallest units
-    # Convert USD to USDC smallest units (string format for x402)
-    amount_usdc = int(price_usd * 1_000_000)
+    # Convert USD to USDC smallest units (string format for x402). Rounded, not
+    # truncated: 0.01605 * 1e6 is 16049.999... in floating point.
+    amount_usdc = round(price_usd * 1_000_000)
 
     # USDC address and EIP-712 domain for the configured network. No fallback:
     # an unknown network used to get the Base Sepolia asset silently (#370);
@@ -250,12 +253,12 @@ def _settlement_unknown_response(request: Request) -> JSONResponse:
     Fields at the top level (as first documented) and under `detail`, like
     every other payment-settlement error (#553).
     """
-    from app.x402.settlement import OUTCOME_UNKNOWN_ADVICE, OUTCOME_UNKNOWN_HEADERS, request_nonce
+    from app.x402.settlement import OUTCOME_UNKNOWN_HEADERS, outcome_unknown_advice, request_nonce
     body = {
         "code": "PAYMENT_SETTLEMENT_UNKNOWN",
         "message": ("The request was processed, but the payment facilitator did not answer, so "
                     "it is unknown whether the payment was collected. The result is withheld. "
-                    + OUTCOME_UNKNOWN_ADVICE),
+                    + outcome_unknown_advice()),
         "nonce": request_nonce(request),
         "x402_status": "settlement_unknown",
     }
@@ -391,16 +394,21 @@ _STRICT_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}\Z")
 
 def _receipt_payer(request) -> Optional[str]:
     """The payer for the receipt: the verified payer if it is an address, else
-    the signed authorization's `from` (checked before verify, v2_payment)."""
+    the signed authorization's `from` (checked before verify, v2_payment).
+
+    Since #647 the verified payer is stored canonical (lowercase), and is the
+    signer's wallet: then the signer's own spelling is returned, so the client
+    gets back the address it signed with, checksum case included."""
     state = getattr(request, "state", None)
     payer = getattr(state, "x402_payer", None)
-    if isinstance(payer, str) and _STRICT_ADDRESS.match(payer):
-        return payer
     try:
         signer = getattr(state, "x402_payment").exact_payload.authorization.from_
     except Exception:
-        return None
-    return signer if isinstance(signer, str) and _STRICT_ADDRESS.match(signer) else None
+        signer = None
+    signer = signer if isinstance(signer, str) and _STRICT_ADDRESS.match(signer) else None
+    if isinstance(payer, str) and _STRICT_ADDRESS.match(payer):
+        return signer if signer is not None and signer.lower() == payer.lower() else payer
+    return signer
 
 
 def encode_payment_response_v2(settlement, request) -> Optional[str]:
@@ -564,9 +572,9 @@ class X402Middleware(BaseHTTPMiddleware):
         of its own, and then checks the result: SettleResponse reports failure
         with success=False rather than an exception (#355).
         """
-        from app.x402.settlement import (AFTER_WORK, OUTCOME_UNKNOWN_ADVICE, OUTCOME_UNKNOWN_HEADERS,
+        from app.x402.settlement import (AFTER_WORK, OUTCOME_UNKNOWN_HEADERS,
                                          outcome_unknown, outcome_unknown_refusal, replay_guard,
-                                         request_nonce)
+                                         request_nonce, valid_transaction)
         from app.x402.audit import log_payment_failed, log_payment_settled
 
         settlement = getattr(request.state, "x402_settlement", None)
@@ -586,6 +594,13 @@ class X402Middleware(BaseHTTPMiddleware):
             payment_payload = getattr(request.state, "x402_payment", None)
             payment_requirements = getattr(request.state, "x402_requirements", None)
             unknown_outcome = False
+            unknown_transaction = None
+            # The log line's form of `failure` (#649): the facilitator's own
+            # text escaped and cut on its own, so the cut never eats it all.
+            logged_failure = None
+            # The audit record's form of `failure` (#741): facilitator text
+            # escaped and cut at 2000; `failure` stays raw for the answer.
+            audited_failure = None
             auth_key = getattr(request.state, "x402_auth_key", None)
             # The Bee call gate must never answer for this request with
             # "nothing was charged" from here on (#588).
@@ -637,11 +652,18 @@ class X402Middleware(BaseHTTPMiddleware):
                     # classifier settle_payment uses too): the unknown-outcome
                     # path below, exactly as for an exception.
                     outcome_unknown.release(auth_key)    # an unknown outcome now
+                    logged_failure = (f"facilitator reported {one_line(failure, quote=True)} "
+                                      f"(the transaction may have been sent)")
+                    audited_failure = (f"facilitator reported {audit_text(failure)} "
+                                       f"(the transaction may have been sent)")
                     failure = f"facilitator reported {failure} (the transaction may have been sent)"
+                    unknown_transaction = valid_transaction(getattr(settlement, "transaction", None))
                     unknown_outcome = True
             except Exception as e:
                 outcome_unknown.release(auth_key)    # an unknown outcome now
-                logger.error(f"x402: Payment settlement failed: {type(e).__name__}: {e}", exc_info=True)
+                # A ValidationError quotes the facilitator's answer (#649).
+                logger.error(f"x402: Payment settlement failed: {one_line(f'{type(e).__name__}: {e}')}",
+                             exc_info=True)
                 failure = f"{type(e).__name__}"
                 unknown_outcome = True
             except BaseException as e:
@@ -654,15 +676,14 @@ class X402Middleware(BaseHTTPMiddleware):
             # A definite answer stays in flight until its resolution is written
             # (aresolve releases it): a duplicate in between is "in progress".
             if failure is not None:
-                if unknown_outcome:
-                    # !r: since #660 this can carry a facilitator's multi-line
-                    # text, and the line must stay one line (settle_payment logs
-                    # it the same way). The audit record keeps it as is.
-                    logger.error(f"x402: settlement failed after delivery on {request.url.path}: {failure!r}")
-                else:
-                    # A refusal: the full reason, as it came, is the #576 record
-                    # in the log (tests/test_x402_facilitator_reason.py).
-                    logger.error(f"x402: settlement failed after delivery on {request.url.path}: {failure}")
+                # Escaped and cut to one line (#649), as settle_payment logs it:
+                # since #660 an unknown outcome can carry a facilitator's
+                # multi-line text, and a definite refusal can come with CR/LF
+                # around its code. The audit record has it escaped and cut at
+                # 2000 characters (#741).
+                tx_note = f" (tx={unknown_transaction})" if unknown_transaction is not None else ""
+                logger.error(f"x402: settlement failed after delivery on {request.url.path}: "
+                             f"{logged_failure or one_line(failure, quote=True)}{tx_note}")
                 if unknown_outcome:
                     # The facilitator may or may not have moved the money: not
                     # a refusal. Same record as settlement.py uses for it. Not
@@ -670,9 +691,10 @@ class X402Middleware(BaseHTTPMiddleware):
                     # and the work has already run. The result stays withheld,
                     # the idempotency entry stays "settling" and the
                     # authorization stays reserved: its nonce may be spent.
-                    log_payment_failed(client_ip=client_ip, reason=failure, stage="settle",
+                    log_payment_failed(client_ip=client_ip, reason=audited_failure or audit_text(failure),
+                                       stage="settle",
                                        wallet_address=payer, nonce=request_nonce(request),
-                                       x402_version=paid_version(request))
+                                       x402_version=paid_version(request), transaction_hash=unknown_transaction)
                     x402_settlements_total.labels(result="error", version=paid_version_label(request)).inc()
                     # The write-ahead entry (AFTER_WORK, on disk) is the record:
                     # the dependency stops any later attempt with it before the
@@ -681,7 +703,8 @@ class X402Middleware(BaseHTTPMiddleware):
                 else:
                     settlement_refused(request)
                     log_payment_settled(client_ip=client_ip, payer=payer, transaction_hash=None,
-                                        network=to_v1(settings.X402_NETWORK), success=False, error_reason=failure,
+                                        network=to_v1(settings.X402_NETWORK), success=False,
+                                        error_reason=audit_text(failure),
                                         nonce=request_nonce(request), x402_version=paid_version(request))
                     remembered = prior is not None
                     x402_settlements_total.labels(
@@ -798,7 +821,7 @@ class X402Middleware(BaseHTTPMiddleware):
             content={
                 "code": "DELIVERY_FAILED_AFTER_PAYMENT",
                 "message": ("The payment was collected but the request failed before completing. "
-                            "Contact the operator with this transaction for a refund."),
+                            + report_advice("transaction")),
                 "transaction": tx_hash,
                 "x402_status": "settled_not_delivered",
             },

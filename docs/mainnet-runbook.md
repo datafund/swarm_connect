@@ -20,7 +20,7 @@ Do these in order. Rehearse on staging first, with the same settings and a tiny 
 | 6 | **Free tier** | Decide whether it stays on (`X402_FREE_TIER_ENABLED`) and at what rate (`X402_FREE_TIER_RATE_LIMIT`). It is bounded by the free ceiling. |
 | 7 | **Backups** | Install the backup cron (section 4) and test a restore once. |
 | 8 | **Alerts** | Apply the alert rules (`scripts/apply_grafana.py`) and check they reach someone (section 5). |
-| 9 | **Terms** | Terms and refund policy published and linked *(requires the terms PR for #383)*. |
+| 9 | **Alpha notice** | By maintainer decision (2026-11-06, #685) there are no full terms: the [alpha notice](../ALPHA_NOTICE.md) stands in for them (alpha software, no guarantees, refunds should not be expected, spend small amounts, test on staging or the free tier first). Set the GitHub environment variables `TERMS_URL` to its URL on `main` (`https://github.com/datafund/swarm_connect/blob/main/ALPHA_NOTICE.md`) and `SUPPORT_CONTACT` to the feedback contact, in `production` and `staging`; deploy.yml writes both. Check that `GET /` shows them as `terms_url` and `support_contact`. |
 | 10 | **Smoke test** | One real payment of a few cents, end to end: 402 → pay → 2xx, a `payment_settled` and a `payment_delivered` audit line with the same transaction, and the USDC visible at the pay-to address. |
 
 
@@ -115,13 +115,13 @@ sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && sudo sy
 
 ## 3. Refunds and reconciliation
 
-The audit log is `data/x402_audit.jsonl` on the persistent volume (`/opt/swarm_connect_data/` on the host). Loki also receives the gateway's log lines.
+The audit log is `data/x402_audit.jsonl` on the persistent volume (`/opt/swarm_connect_data/` on the host). Loki also receives the gateway's log lines; to read them after a deploy, see "Reading the gateway's logs after a deploy (#661)" at the end of this section.
 
 | Situation | What the log shows | Action |
 |---|---|---|
 | Paid and delivered | `payment_settled` (success, `transaction_hash`), then `payment_delivered` (same transaction, `resource`: batchID, reference or credited bytes) | None |
 | Settlement refused | `payment_settled` with `success: false`. Nothing was delivered and nothing was collected by this request | None; the client was told to pay again. **Unless** an earlier `payment_failed` `stage: settle` record has the same `nonce`: then this refusal is probably that earlier transfer having spent the nonce (the client got `409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN`, not a 402). Handle it as "Settlement error (outcome unknown)" |
-| Settlement error (outcome unknown) | `payment_failed` with `stage: settle` (reason `settlement interrupted (CancelledError)` when a shutdown or disconnect cut the wait short, or `facilitator reported <reason> (the transaction may have been sent)` when the facilitator answered `success: false` with anything but a refusal known to be decided before broadcasting, #660: free text, an unknown code, no reason, `settlement_pending`, the `transaction_failed` codes, or any answer with a transaction hash; for a settlement before the work, the gateway log line names that hash as `tx=`, while the fallback's line after the work does not; the transfer can still be mined until the authorization's `validBefore` has passed; `unknown` stands for a missing or empty reason), counted as `result="error"`; a later retry of the same authorization refused by the facilitator, at verify or at settle, is counted as `result="refused_after_unknown"`. Nothing delivered (the client got `502 PAYMENT_SETTLEMENT_UNAVAILABLE`, or `502 PAYMENT_SETTLEMENT_UNKNOWN` if the route had already done its work). Every later attempt with the same authorization that is answered `409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN` logs `payment_failed` with `stage: outcome_unknown_retry`, the `nonce`, and in `reason` where it was stopped: `after_work` (its work had run; stopped before running again), `verify` or `settle` (the facilitator refused it, with its reason), or `in_use` (still reserved after an interrupted settlement). A parallel duplicate during a settlement is **not** one of these: it logs `stage: duplicate_in_progress` and the client got `409 PAYMENT_SETTLEMENT_IN_PROGRESS`; no action. A refusal at `settle` also logs `payment_settled` `success: false` | **Check on-chain** whether the authorization `nonce` in the `payment_failed` record was used (USDC `authorizationState(payer, nonce)`, or the payer's transfer with that nonce). **Match on the nonce, not on the time:** the documented recovery is a retry with the same authorization, which settles the same nonce. If a later `payment_settled` (`success: true`) or `payment_delivered` with the same `nonce` exists, that transfer paid for a delivery: **no refund**. Only a used nonce with no such later record is a refund |
+| Settlement error (outcome unknown) | `payment_failed` with `stage: settle` (reason `settlement interrupted (CancelledError)` when a shutdown or disconnect cut the wait short, or `facilitator reported <reason> (the transaction may have been sent)`, the reason escaped on one line and cut to 2000 characters (#741), when the facilitator answered `success: false` with anything but a refusal known to be decided before broadcasting, #660: free text, an unknown code, no reason, `settlement_pending`, the `transaction_failed` codes, or any answer with a transaction hash; for a settlement before the work, the gateway log line names that hash as `tx=`, while the fallback's line after the work does not; the transfer can still be mined until the authorization's `validBefore` has passed; `unknown` stands for a missing or empty reason), counted as `result="error"`; a later retry of the same authorization refused by the facilitator, at verify or at settle, is counted as `result="refused_after_unknown"`. Nothing delivered (the client got `502 PAYMENT_SETTLEMENT_UNAVAILABLE`, or `502 PAYMENT_SETTLEMENT_UNKNOWN` if the route had already done its work). Every later attempt with the same authorization that is answered `409 PAYMENT_AUTHORIZATION_OUTCOME_UNKNOWN` logs `payment_failed` with `stage: outcome_unknown_retry`, the `nonce`, and in `reason` where it was stopped: `after_work` (its work had run; stopped before running again), `verify` or `settle` (the facilitator refused it, with its reason; `verify (payer_mismatch)` when its verify answer named another payer than the signer, #647), or `in_use` (still reserved after an interrupted settlement). A parallel duplicate during a settlement is **not** one of these: it logs `stage: duplicate_in_progress` and the client got `409 PAYMENT_SETTLEMENT_IN_PROGRESS`; no action. A refusal at `settle` also logs `payment_settled` `success: false` | **Check on-chain** whether the authorization `nonce` in the `payment_failed` record was used (USDC `authorizationState(payer, nonce)`, or the payer's transfer with that nonce). **Match on the nonce, not on the time:** the documented recovery is a retry with the same authorization, which settles the same nonce. If a later `payment_settled` (`success: true`) or `payment_delivered` with the same `nonce` exists, that transfer paid for a delivery: **no refund**. Only a used nonce with no such later record is a refund |
 | Purchase in flight at shutdown | `payment_failed` `delivery_after_settlement` with `Bee purchase in flight at shutdown, a batch may exist on-chain unlabelled` and the label | Look for a `recovered` batch with that depth and amount created after the `purchase_pending` start block; then as below: assign **or** refund |
 | Paid stamp purchase, Bee response lost | `purchase_pending` (tx, label, depth, amount, start block, payer); the client got `202`. Later `payment_delivered` with `late: true` and the batchID (found and registered), or `payment_failed` `delivery_after_settlement` with `stamp purchase after settlement: not found`/`refused by Bee`/`already registered`/`lookup interrupted` | Found: none. Otherwise look in Bee `/stamps` for the label from `purchase_pending`. A batch Bee labelled `recovered` with that depth and amount, created after the start block, may be it: the gateway never assigns those itself, because a concurrent purchase could produce one too. Do **exactly one** of: register it to the payer (if you can tell it is theirs), or **refund**. Record which, next to the transaction in the ops log. After registering, tell the payer the batchID directly: a retry with their Idempotency-Key keeps answering `DELIVERY_FAILED_AFTER_PAYMENT` until the entry expires (24 h). To change that answer, stop the gateway, set the entry in `x402_idempotency.json` whose `transaction` matches to `"status": 201` and a base64 `{"batchID": …}` body, and start it again |
 | **Paid, not delivered** | `payment_failed` with `stage: delivery_after_settlement` and `tx=` in the reason. The client received `x402_status: settled_not_delivered` and the transaction | **Refund** the transaction amount to the payer, or deliver manually |
@@ -147,11 +147,49 @@ Refunds are manual USDC transfers from the pay-to wallet to the payer address in
 
 **Hung disk under the payment state.** Symptoms: paid requests get `503 PAYMENT_STATE_UNAVAILABLE`, the first ones about 5 seconds late (`X402_SETTLEMENT_STATE_WRITE_TIMEOUT_SECONDS`), later ones at once; `/health` reports `status: degraded` with `PAYMENT_STATE_UNAVAILABLE: x402_settlement_unknown.json is unresponsive`; the log has an ERROR "settlement-state disk I/O is not responding". Cause: writes to the data volume do not return (a stuck network or block device, a frozen filesystem); the gateway writes a record before every settlement and will not settle without it. No payment was settled for these requests. (A **full** disk is different: writes fail at once with ENOSPC, and the cause shown is `unwritable`, as described above.) Recovery: fix the storage. The first write that completes clears the warning and paid requests resume by themselves; while no write is pending the gateway probes with a write at most every 5 seconds, so the warning also clears with no paid traffic. Paid requests are refused at once while the oldest pending write is older than the timeout. A process that is stopped while a write hangs still exits (the writer threads do not hold it), and the hung write never landed, so nothing is lost. It may leave a temporary `.tmp-*.json` file next to `x402_settlement_unknown.json` in the data directory; it is incomplete and safe to delete. `X402_SETTLEMENT_STATE_WRITE_TIMEOUT_SECONDS` (default 5) must be greater than 0 and at most 60; any other value, including `nan` or `inf`, stops the gateway at startup.
 
+### Reading the gateway's logs after a deploy (#661)
+
+A deploy or a config change replaces the gateway container, and `docker logs` shows only the new container. The earlier lines are in Grafana Cloud Loki, which receives everything the two gateway containers write.
+
+**Where they are.** The stream is `{job="swarm_connect/gateway"}`, with these labels (set in `monitoring/alloy/config.alloy`):
+
+- `environment`: `main` (production) or `development` (staging).
+- `container`: the compose service name, `provenance_gateway` or `provenance_gateway_dev`. It is not the container id, so the replaced container's lines are in the same stream as the new one. Find them by time.
+- `host`: the deploy host, from `HOST_LABEL`. When `HOST_LABEL` is unset, the label is empty or absent (`config.alloy` sets it to the empty value), so a `host="<name>"` filter matches nothing from that host, and `host=""` selects it.
+- `level`: `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`, taken from the start of the line. A line that does not start with a level, such as a traceback continuation, has no `level` label.
+
+Alloy sets only `job` and these labels. Loki indexes labels. Any other search, such as a transaction hash, is a filter that Loki applies at query time. Loki keeps lines for the retention set in Grafana Cloud. This repository does not pin it (the 14 days in `CLAUDE.md` are for metrics), and recording the configured value is tracked in #726.
+
+**How to read them.** The steps in this part, Explore, **Show context** and the `|=` and `|~` filters, are Grafana and LogQL behaviour, not gateway configuration. In Grafana, open Explore, choose the Loki data source, and set the time range to the incident window. Start with one environment's warnings and errors:
+
+```
+{job="swarm_connect/gateway", environment="main", level=~"WARNING|ERROR|CRITICAL"}
+```
+
+To follow one payment or batch, filter on the transaction hash (the `tx=` field) or the batch id. The paid-non-delivery lines also name the payer address as `payer=`. The gateway writes the hash as the facilitator returned it, without changing its case, and a hash copied from a block explorer may differ in case. `|=` is case-sensitive and `|~ "(?i)..."` ignores case, so use `(?i)` for hashes and addresses. The authorization `nonce` is not logged for an accepted payment. It is in the audit log records described above.
+
+```
+{job="swarm_connect/gateway", environment="main"} |~ "(?i)<tx hash>"
+{job="swarm_connect/gateway", environment="main"} |~ "(?i)<batch id>"
+{job="swarm_connect/gateway", environment="main"} |~ "(?i)payer=<address>"
+```
+
+To see everything around a moment, including traceback lines, narrow the time range to a few minutes and drop the `level` filter: `{job="swarm_connect/gateway", environment="main"}`. On a single line, **Show context** shows the lines just before and after it. The dashboard `datafund.grafana.net/d/gateway-overview` has two log panels, both filtered by its Environment selector. **Recent Errors and Warnings** shows the lines at WARNING and above, with the same query as the first example, but with the Environment selector in place of `environment="main"`. **Log Volume by Level** shows the rate of all lines per level, INFO and lines without a level included, not the lines themselves.
+
+**What is not in Loki.**
+
+- Lines that Alloy had not read, or dropped, before the container was replaced. They are gone with the container. While the container still runs, read them with `docker logs` on the host before the next deploy.
+- Lines from before 2026-11-06. Log shipping was in the config from 2026-09-17, but Loki refused every push until the token got `logs:write` on 2026-11-06. This comes from the maintainer's comment on #661, not from a file in this repository.
+- Logs of the Bee nodes, Alloy and the reverse proxy. Alloy ships only the two gateway containers.
+- The x402 audit log. It is `x402_audit.jsonl` on the persistent volume (the start of this section) and survives container replacement.
+
+**If a query returns nothing**, check the environment and the time range first. Then check whether **Gateway logs dropped** or **Gateway logs missing in Loki** fired ("Log delivery alerts (#672)" in section 5). Both environments share one Alloy, which runs the config of the branch deployed last ("Which deploy adds the probe" in section 5).
+
 ## 4. Backups and restore
 
 `scripts/backup_state.sh` archives `/opt/swarm_connect_data` and `/opt/swarm_connect_dev_data`. They hold the ownership registry, prepaid bandwidth credit, pool state, allowance and spend counters, stored Idempotency-Key results, and the audit log. If `x402_idempotency.json` is unreadable, the gateway keeps it, saves a `.corrupt-<ts>` copy, logs an ERROR and refuses keyed paid requests (`503 IDEMPOTENCY_UNAVAILABLE`); restore it from backup, or move it away to start empty (retries of the last 24 h are then charged again). `x402_settlement_unknown.json` (payment authorizations whose settlement got no answer, 24 h) is handled the same way, except that while it is unreadable **every** paid request is refused (`503 PAYMENT_STATE_UNAVAILABLE`, uncharged): restore it from backup, or move it away to start empty (a retry of an authorization from the last 24 h may then get a payable 402, or rerun work that already ran). Either way, **restart the gateway** afterwards: the file is read only at startup, and until then the 503 persists.
 
-**The archives contain bearer credit tokens.** Treat every copy, including the off-host one, as secret, and set retention on the remote side as well: the script only prunes locally.
+**The archives contain bearer credit tokens.** Treat every copy, including the off-host one, as secret, and set retention on the remote side as well: the script only prunes locally. An S3 copy (below) is encrypted before it leaves the host; an rsync/scp copy is not.
 
 Install it **outside** the deployed checkout (every deploy re-clones `/opt/swarm_connect`), nightly, with an off-host copy:
 
@@ -233,6 +271,95 @@ To recover:
 
 Rotated files stay on the volume, and are therefore in the backups.
 
+### Off-host copy to an S3-compatible bucket (#493)
+
+`backup_state.sh` can also copy each archive to an S3-compatible object store, in addition to `BACKUP_REMOTE` or instead of it. It works with any provider that speaks the S3 API: AWS, or another provider through a custom endpoint. Nothing changes until it is configured. With no `BACKUP_S3_*` setting and no settings file, the script does exactly what it did before. Each archive is uploaded **encrypted**:
+- The script runs `age -r <recipient>` on the archive in a temporary directory that only ever holds ciphertext. The host holds only the public recipient, so it cannot decrypt its own uploads.
+- It uploads `<archive>.tar.gz.age` and `<archive>.tar.gz.age.sha256` next to each other. The checksum covers the **ciphertext**, in `sha256sum -c` format, so a downloaded copy can be checked without the decryption key. `age -d` checks the plaintext itself: age authenticates what it decrypts and refuses a modified file.
+- It then lists the prefix and compares the size of both objects with the local files. **There is no re-download check:** the host's key deliberately has no read right, so a host cannot fetch back the archives. Test a real restore by hand from time to time, as below.
+
+Failure semantics are the same as for `BACKUP_REMOTE`. Any configuration error, encryption failure, failed upload or size mismatch logs `FAILED: off-host copy of <archive> to …`, keeps the local archive, makes the run exit 1, and leaves `.last_success` untouched. A configuration error does not stop the local archives: they are still written, and each logs `FAILED: off-host copy of <archive> to S3: <reason>`.
+
+**Tool: rclone, pinned to v1.75.2.** The script refuses any other version (`rclone vX is installed, expected exactly v1.75.2`). The reasons for rclone are in the script header: one upstream `.deb`, any S3 provider, credentials passed in its environment (never on a command line, so nothing shows in `ps`), and support for a put+list-only key. Ubuntu 24.04's own `rclone` package is an older release, so do not use it.
+
+Setup, as root on each gateway host:
+
+```sh
+apt-get install -y age
+cd /tmp && curl -fsSLO https://downloads.rclone.org/v1.75.2/rclone-v1.75.2-linux-amd64.deb
+echo "efbfe852181f7191eb3c9043ed1ab49c9b2d0ba045c61c926a5da111c939ec5c  rclone-v1.75.2-linux-amd64.deb" | sha256sum -c -
+dpkg -i rclone-v1.75.2-linux-amd64.deb && rclone version | head -1      # rclone v1.75.2
+# the script itself: same path and mode as before (re-run after every change to it)
+install -m 0755 /opt/swarm_connect/scripts/backup_state.sh /usr/local/sbin/swarm_connect_backup
+# settings and credentials: one root-only file outside the checkout, parsed (never sourced) by the script
+install -d -m 0700 /etc/swarm_connect
+install -m 0600 /dev/null /etc/swarm_connect/backup_s3.env
+cat > /etc/swarm_connect/backup_s3.env <<'ENV'
+BACKUP_S3_URI=s3://<bucket>/<host-prefix>
+BACKUP_S3_ENDPOINT=<https://endpoint-of-the-provider, or leave the line out for AWS>
+BACKUP_S3_REGION=<region>
+BACKUP_S3_AGE_RECIPIENT=<gateway-state-age-recipient>
+BACKUP_S3_ACCESS_KEY_ID=<access key id>
+BACKUP_S3_SECRET_ACCESS_KEY=<secret access key>
+ENV
+/usr/local/sbin/swarm_connect_backup     # first run by hand; each archive must log "copied off-host to s3://..."
+```
+
+The cron line in `/etc/cron.d/swarm_connect_backup` stays as it is. It must not carry any `BACKUP_S3_*` credential: the script refuses `BACKUP_S3_ACCESS_KEY_ID` and `BACKUP_S3_SECRET_ACCESS_KEY` from the environment and accepts them only from the file. The file:
+- has the same format and checks as `/etc/swarm_connect/bee_keys.env` (below): `KEY=VALUE` lines for the six settings above only, `#` comments, literal values, optionally quoted (quotes are needed for several recipients);
+- is refused if it is a symlink, is not owned by root, or can be written by group or others, or its directory can;
+- has values that override the environment. `BACKUP_S3_ENV_FILE` names another file, by absolute path; the empty value means no file.
+
+`BACKUP_S3_URI`, `BACKUP_S3_ENDPOINT`, `BACKUP_S3_REGION` and `BACKUP_S3_AGE_RECIPIENT` may also be set in the environment, but keep them in the file so that cron and a manual run match. These are host settings for the cron job, not gateway settings, so they are not in `.env.example`.
+
+The script before #493 ran under `/bin/sh`. It is now a bash script (`#!/usr/bin/env bash`). The cron line keeps working unchanged: it runs `/usr/local/sbin/swarm_connect_backup` by its path, so the shebang picks the interpreter, and `install -m 0755` sets the executable bit. Hosts keep running the old copy until the `install` line above is run again.
+
+**The bucket**, set up once by an account that is not on any gateway host:
+1. Create a dedicated bucket with **Object Lock** enabled; this also turns versioning on. Set a default retention, for example GOVERNANCE (or COMPLIANCE) mode for 30 days. Where a provider has no Object Lock, turn on versioning at least. Use one prefix per host (`<bucket>/<host-prefix>/`).
+2. Create an access key per host, limited to that host's prefix with **put and list only**. In AWS IAM terms:
+
+   ```json
+   {"Version": "2012-10-17", "Statement": [
+     {"Effect": "Allow", "Action": ["s3:PutObject"], "Resource": ["arn:aws:s3:::<bucket>/<host-prefix>/*"]},
+     {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::<bucket>"],
+      "Condition": {"StringLike": {"s3:prefix": ["<host-prefix>/", "<host-prefix>/*"]}}}]}
+   ```
+
+   No `s3:GetObject`, `s3:DeleteObject`, retention, lifecycle or bucket-policy rights. A compromised host can then add objects but cannot read, delete or shorten the retention of any. An upload under an existing name only adds a new version, and the old one stays locked. The script works with exactly these rights; it never checks or creates the bucket and never reads an object back.
+3. Add a **lifecycle rule** on the prefix: expire current objects after 30 days, delete noncurrent versions after 1 day, and remove expired delete markers. Object Lock keeps each version until its retention ends; the lifecycle removes it after that. The script uploads daily and does not make separate monthly copies. If monthly history is needed, keep it with a provider-side rule or a separate job that copies the first archive of each month to another prefix with a longer lifecycle. Example (AWS syntax; other providers have an equivalent):
+
+   ```json
+   {"Rules": [{"ID": "gateway-state-30d", "Status": "Enabled", "Filter": {"Prefix": "<host-prefix>/"},
+     "Expiration": {"Days": 30}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1}}]}
+   ```
+
+4. Keep a separate **read** key for restores, off every gateway host, with the age identity's holders.
+
+The opt-in test `RUN_S3_BACKUP_TEST=1 pytest tests/test_backup_s3_minio.py` runs this setup against MinIO in Docker. It uses a bucket with object lock, a put+list-only key, real age and the pinned rclone, and checks success, wrong credentials, an unreachable endpoint and a full restore.
+
+**Key custody.** The gateway-state age key is its own key. Never use the Bee keystore key for it (§6), and never put its identity (`AGE-SECRET-KEY-…`) on a gateway host; the script refuses it as a recipient. Generate it with `age-keygen` on an offline machine, give the public `age1…` recipient to the hosts, and keep the identity as for the Bee key: two copies with named holders. The bucket's admin account, the restore read key and the age identity are held by people, not by any gateway host.
+
+**Rotating the age key:** set the new recipient in `/etc/swarm_connect/backup_s3.env` on every host. The next run encrypts to it. Keep the old identity until every archive encrypted to it has expired from the bucket (the lifecycle period plus the lock period).
+
+**Bumping rclone:** the version is pinned in `RCLONE_PIN` in the script. Install the new release on a test host, run the MinIO test with the new `rclone/rclone` image tag and digest, then change `RCLONE_PIN`, this install step (version and sha256 from the release's `SHA256SUMS`) and the test pin together. Afterwards reinstall the script and the new rclone on every host together: until both are updated, every S3 copy fails with the version message.
+
+**Restore from the bucket**, on an admin workstation that holds the read key and the age identity (never on a gateway host):
+
+```sh
+# the read key in rclone's environment, not on the command line
+export RCLONE_CONFIG_RESTORE_TYPE=s3 RCLONE_CONFIG_RESTORE_PROVIDER=Other RCLONE_CONFIG_RESTORE_ENDPOINT=<endpoint> RCLONE_CONFIG_RESTORE_REGION=<region>
+read -r RCLONE_CONFIG_RESTORE_ACCESS_KEY_ID; read -rs RCLONE_CONFIG_RESTORE_SECRET_ACCESS_KEY
+export RCLONE_CONFIG_RESTORE_ACCESS_KEY_ID RCLONE_CONFIG_RESTORE_SECRET_ACCESS_KEY
+rclone lsf restore:<bucket>/<host-prefix>/ | sort | tail -4                           # newest archives
+rclone copy restore:<bucket>/<host-prefix>/ ./restore --include 'swarm_connect_data-<stamp>.tar.gz.age*'
+cd restore && sha256sum -c swarm_connect_data-<stamp>.tar.gz.age.sha256              # must print OK
+age -d -i <identity file> -o swarm_connect_data-<stamp>.tar.gz swarm_connect_data-<stamp>.tar.gz.age
+tar -tzf swarm_connect_data-<stamp>.tar.gz | head                                      # sanity check
+scp swarm_connect_data-<stamp>.tar.gz root@<gateway-host>:/var/backups/swarm_connect/
+```
+
+Then continue with the restore steps above (`tar -xzf … -C /opt`). The decrypted archive contains bearer credit tokens: delete it from the workstation afterwards.
+
 ### Bee node identity (keystores)
 
 Each Bee node's identity is in `/home/bee/.bee/keys/` inside its volume: `swarm.key` (the Ethereum key, which is the node's wallet: xBZZ, xDAI, chequebook and stamp ownership), `libp2p_v2.key` and `pss.key`. The keys are encrypted with the keystore password (`BEE_PASSWORD`, `BEE_DEV_PASSWORD`). If a node is rebuilt with a new identity, it cannot spend the old wallet's funds.
@@ -244,7 +371,7 @@ This is a **separate backup class** from gateway state, with a separate script, 
 - The host holds only the **public** age recipient. The script refuses an `AGE-SECRET-KEY-…` value.
 - The script also refuses to run when its destination equals or nests with the gateway-state destination (`BACKUP_REMOTE`) or its local directory overlaps `BACKUP_DIR`.
 
-It is separate from `backup_state.sh`, not a flag on it. The wallet class needs its own recipient, destination, markers and cadence, and a separate file can be installed and permissioned on its own without touching the nightly state job. The S3 target in #493 can be added to both scripts later.
+It is separate from `backup_state.sh`, not a flag on it. The wallet class needs its own recipient, destination, markers and cadence, and a separate file can be installed and permissioned on its own without touching the nightly state job. The S3 target (#493, above) is in `backup_state.sh` only; this script still copies with rsync or scp.
 
 **Setup**, as root on each gateway host:
 
@@ -440,6 +567,8 @@ The two payment state files are rewritten as paid requests go through. While a w
 
 The gateway's logs go to Grafana Cloud Loki through Alloy, on a pipeline separate from the metrics. When it breaks, every other alert stays quiet. In #661 the token lacked `logs:write` and the logs of an unknown period were lost.
 
+To read the logs themselves, including those of a replaced container, see "Reading the gateway's logs after a deploy (#661)" in section 3.
+
 | Alert | Meaning | First action |
 |---|---|---|
 | **Gateway logs dropped** (warning) | Alloy gave up on gateway log entries in the last 15 minutes (`loki_write_dropped_entries_total`, by `host` and `reason`). Those lines are lost | On the host, `docker logs` of the Alloy container, searched for `final error sending batch`. A 401 with `invalid scope requested`: add `logs:write` to the access policy of `GRAFANA_CLOUD_API_TOKEN` in Grafana Cloud (Access Policies, policy `alloy-metrics-push`); the existing token picks it up within 15 minutes, no redeploy needed. Another 401: wrong `GRAFANA_CLOUD_LOKI_USERNAME` (the Loki tenant id, not the Prometheus one) or a revoked token. 429, `rate_limited` or `stream_limited`: Grafana Cloud limits. `queue_is_full`: Loki slow or unreachable from the host |
@@ -470,6 +599,7 @@ If the series are missing, Alloy did not load the config: `docker logs` of the A
 | PayAI API key (`X402_FACILITATOR_PAYAI_API_KEY_ID` / `_SECRET`) | GitHub secrets on the `staging` / `production` environment → `/opt/swarm_connect*.env` | Create a new key in the PayAI merchant portal, update **both** secrets together, redeploy, check that the deploy-time check passes and a payment settles, then revoke the old key in the portal. Tokens live 120 s and are signed per process, so the old key is not used after the redeploy. If the secret may have leaked, revoke it first. Until the new key is deployed the gateway keeps signing with the revoked one; whether PayAI then refuses those requests or serves them on the free lane is not verified, so expect failed payments. To fall back to the free lane on purpose, clear both secrets and redeploy |
 | `NOTARY_PRIVATE_KEY` | GitHub secret → env file | `scripts/generate_notary_key.py`, update the secret, redeploy. Publish the new notary address |
 | `GNOSIS_PRIVATE_KEY` (for-owner) | GitHub secret → env file | New key, move funds, update the secret, redeploy |
+| Gateway-state backup age key | Identity offline, off every gateway host; only the public recipient is in `/etc/swarm_connect/backup_s3.env` (§4) | Set the new recipient on every host; keep the old identity until its archives have expired from the bucket |
 | Bee wallet (node identity) | Keystore in `keys/` of the `bee-data` / `bee-dev-data` volume, encrypted with `BEE_PASSWORD` / `BEE_DEV_PASSWORD` from `/opt/swarm_connect_host.env`. Backed up by `scripts/backup_bee_keys.sh` (§4) | See *Bee node identity: custody* below |
 
 Keep hot wallets (the Bee node, the Gnosis signer) funded for days, not months, and let the balance alerts prompt top-ups.

@@ -90,8 +90,9 @@ def test_malformed_free_tier_request_does_not_use_a_slot(x402_on, method, url, k
 
 
 def test_well_formed_free_tier_request_still_uses_a_slot(x402_on, monkeypatch):
-    # The route refuses the request after the dependency (chunk upload is off),
-    # which is enough to show the dependency ran and counted it.
+    # With chunk upload off the dependency gives the route's 404 before the
+    # free tier, so it is on here.
+    monkeypatch.setattr(settings, "CHUNK_UPLOAD_ENABLED", True)
     spy = MagicMock(side_effect=check_rate_limit)
     with patch.object(dependency, "check_rate_limit", spy):
         TestClient(_app()).post("/api/v1/chunks/credit?mb=100", headers={"X-Payment-Mode": "free"})
@@ -291,7 +292,8 @@ def test_paid_bad_topup_amount_is_not_verified(x402_on, mb):
     fac.settle.assert_not_awaited()
 
 
-def test_well_formed_topup_amount_still_gets_402(x402_on):
+def test_well_formed_topup_amount_still_gets_402(x402_on, monkeypatch):
+    monkeypatch.setattr(settings, "CHUNK_UPLOAD_ENABLED", True)
     r = TestClient(_app()).post("/api/v1/chunks/credit?mb=100")
     assert r.status_code == 402
 
