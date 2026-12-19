@@ -32,6 +32,9 @@ MALFORMED_PLANTED = {
     "zero": "0" * 64,
     "blank": "   ",
     "inner space": VALID_PLANTED[:30] + " " + VALID_PLANTED[31:],
+    # eth_account's UnicodeEncodeError quotes the character and its position.
+    "non-ascii": "ab" * 31 + "a\u00e9",
+    "nbsp": "ab" * 31 + "a\u00a0",
 }
 
 
@@ -65,6 +68,10 @@ def _start(monkeypatch):
 
 
 def _assert_no_key(text, value):
+    for ch in {c for c in value if not c.isascii()}:
+        assert ch not in text
+        assert ascii(ch)[1:-1] not in text          # '\\xe9', as a repr shows it
+        assert ascii(ascii(ch))[2:-2] not in text   # '\\\\xe9', a repr of a repr
     value = value.strip().removeprefix("0x")
     if len(value) >= 8:
         assert value.lower() not in text.lower()
@@ -109,7 +116,22 @@ def test_the_refusal_carries_no_chained_exception(notary):
     with pytest.raises(RuntimeError) as exc:
         signing.validate_notary_config()
     assert exc.value.__cause__ is None
+    assert exc.value.__context__ is None
     assert exc.value.__suppress_context__
+
+
+@pytest.mark.parametrize("name", sorted(MALFORMED_PLANTED))
+def test_the_lazy_signer_error_and_log_carry_no_key_text(notary, caplog, name):
+    """The signer itself, as /notary/info and sign=notary build it, and as the
+    deploy check builds it (its log line reaches the public deploy log)."""
+    value = MALFORMED_PLANTED[name]
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(signing.SigningServiceError) as exc:
+            signing.SigningService(value)
+    assert str(exc.value).startswith("Invalid private key")
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__
+    _assert_no_key(str(exc.value), value)
+    _assert_no_key(caplog.text, value)
 
 
 # --- startup goes on ----------------------------------------------------------
@@ -172,8 +194,10 @@ X402_OFF = {"X402_ENABLED": "false"}
 @pytest.mark.parametrize("value,reason", [
     ("", "NOTARY_PRIVATE_KEY is not set"),
     (MALFORMED_PLANTED["not hex"], "NOTARY_PRIVATE_KEY is malformed"),
+    (MALFORMED_PLANTED["non-ascii"], "NOTARY_PRIVATE_KEY is malformed"),
+    (MALFORMED_PLANTED["nbsp"], "NOTARY_PRIVATE_KEY is malformed"),
     (PUBLISHED_PLANTED, "NOTARY_PRIVATE_KEY is a key that was published as a documentation example"),
-], ids=["missing", "malformed", "published"])
+], ids=["missing", "malformed", "non-ascii", "nbsp", "published"])
 def test_the_deploy_check_refuses_like_startup(tmp_path, value, reason):
     code, out = run_check(tmp_path, {**X402_OFF, "NOTARY_ENABLED": "true",
                                      "NOTARY_PRIVATE_KEY": value})

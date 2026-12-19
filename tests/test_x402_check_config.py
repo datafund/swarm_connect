@@ -217,7 +217,7 @@ def test_deploy_check_uses_the_new_containers_env_and_fails_the_job():
     refused = re.search(r"\n\s*3\)(.*?);;", after, re.S)
     assert refused and "x402 or notary configuration refused" in refused.group(1) and "exit 1" in refused.group(1)
     other = re.search(r"\n\s*\*\)(.*?);;", after, re.S)
-    assert other and "could not run" in other.group(1) and "exit 1" in other.group(1)
+    assert other and "x402 or notary configuration check could not run" in other.group(1) and "exit 1" in other.group(1)
     assert "refused" not in other.group(1)
 
 

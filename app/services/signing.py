@@ -91,8 +91,13 @@ class SigningService:
                 logger.error(f"Failed to initialize SigningService: {e}")
                 raise
             except Exception as e:
-                logger.error(f"Failed to initialize SigningService: {e}")
-                raise SigningServiceError(f"Invalid private key: {e}")
+                # The type only, never str(e): eth_account's errors can quote
+                # the key, such as a UnicodeEncodeError naming a character of
+                # it and its position. The deploy check builds this signer, and
+                # the deploy log is public. No chained exception either.
+                reason = type(e).__name__
+                logger.error(f"Failed to initialize SigningService: invalid private key ({reason})")
+                raise SigningServiceError(f"Invalid private key ({reason})") from None
 
     @property
     def is_configured(self) -> bool:

@@ -627,7 +627,7 @@ jobs:
               echo "::error title=x402 or notary configuration refused::$BRANCH_SERVICE would refuse to start with this x402 or notary configuration (see the message above); the running gateway was not touched"
               exit 1 ;;
             *)
-              echo "::error title=x402 configuration check could not run::exit $CHECK_RC, see the output above; the running gateway was not touched"
+              echo "::error title=x402 or notary configuration check could not run::exit $CHECK_RC, see the output above; the running gateway was not touched"
               exit 1 ;;
           esac
 
