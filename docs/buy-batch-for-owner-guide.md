@@ -70,17 +70,21 @@ and nothing is charged.
 Response `500` `DELIVERY_FAILED_AFTER_PAYMENT` (`x402_status: "settled_not_delivered"`,
 `transaction`, under `detail`): the payment settled, and then no batch was created. Either
 the signer became busy between the check and createBatch, or createBatch failed (no
-connection, or a reverted transaction). You paid and got nothing: report it with the
+connection, an RPC read or signing failure before it was sent, or a reverted
+transaction). You paid and got nothing: report it with the
 transaction, as for the pool. A retry with the same `Idempotency-Key` gets
 `409 IDEMPOTENCY_KEY_SETTLED_PENDING` with the same transaction and is not charged again.
 Without payment (free tier, or x402 off) the same failures answer `503 SIGNER_BUSY` and
 `502 CREATE_BATCH_FAILED`.
 
-The gateway's daily spend hold for the batch is given back whenever no BZZ was spent:
-every refusal above, a refused or failed settlement, and a failed createBatch. Only a
-createBatch whose receipt wait failed keeps it: any error while waiting for the receipt
+The gateway's daily spend hold for the batch is given back on every refusal above, a
+refused or failed settlement, and a failed createBatch. Two cases
+keep it. A createBatch whose receipt wait failed: any error while waiting for the receipt
 (a timeout, or an RPC error while polling) is answered `202`, since the transaction may
-still mine.
+still mine. And an unexpected error while a transaction (approve or createBatch) is being
+sent, answered `500`, since whether it reached the node is not known. For the approve this
+is stricter than it needs to be, since an approve moves no BZZ; #775 proposes answering
+that case as a plain failure.
 
 Concurrency: the gateway sends one transaction sequence at a time from its signer
 (nonce → `approve` → `createBatch` → receipt), and keeps a standing BZZ allowance of
