@@ -39,6 +39,11 @@ class NotConfiguredError(SigningServiceError):
     pass
 
 
+class PublishedKeyError(SigningServiceError):
+    """Raised when the configured key is one that was published as an example."""
+    pass
+
+
 class SigningService:
     """
     Service for EIP-191 message signing.
@@ -74,16 +79,25 @@ class SigningService:
                 key_hex = key_hex.zfill(64)
 
                 if hashlib.sha256(key_hex.lower().encode()).hexdigest() in _PUBLISHED_KEY_DIGESTS:
-                    raise ValueError("this key was published as a documentation example; "
-                                     "generate one with scripts/generate_notary_key.py")
+                    raise PublishedKeyError("Invalid private key: this key was published as a "
+                                            "documentation example; generate one with "
+                                            "scripts/generate_notary_key.py")
 
                 # Add 0x prefix for eth_account
                 key_with_prefix = f'0x{key_hex}'
                 self._account = Account.from_key(key_with_prefix)
                 logger.info(f"SigningService initialized with address: {self._account.address}")
-            except Exception as e:
+            except PublishedKeyError as e:
                 logger.error(f"Failed to initialize SigningService: {e}")
-                raise SigningServiceError(f"Invalid private key: {e}")
+                raise
+            except Exception as e:
+                # The type only, never str(e): eth_account's errors can quote
+                # the key, such as a UnicodeEncodeError naming a character of
+                # it and its position. The deploy check builds this signer, and
+                # the deploy log is public. No chained exception either.
+                reason = type(e).__name__
+                logger.error(f"Failed to initialize SigningService: invalid private key ({reason})")
+                raise SigningServiceError(f"Invalid private key ({reason})") from None
 
     @property
     def is_configured(self) -> bool:
@@ -222,6 +236,45 @@ class SigningService:
             Hex-encoded SHA-256 hash
         """
         return hashlib.sha256(data).hexdigest()
+
+
+# The start of every refusal by validate_notary_config(); check_config tells a
+# refusal from a check that could not run by it.
+NOTARY_REFUSAL_PREFIX = "Refusing to start with notary enabled"
+
+
+def validate_notary_config() -> None:
+    """Refuse to start with the notary enabled and no usable key (#779).
+
+    Called in the app lifespan and by the deploy check (app/x402/check_config).
+    It builds the signer exactly as get_signing_service() does (SigningService()
+    reading settings.NOTARY_PRIVATE_KEY, the only source of the key), so it
+    refuses exactly the values the first notary request would fail on. The
+    signer is not cached: it is still built on first use, as before.
+
+    Messages name the setting, never its value or any part of it, and the
+    signer's own exception is not chained (uvicorn prints the traceback, and
+    the deploy log is public).
+
+    Raises:
+        RuntimeError: starting with NOTARY_PRIVATE_KEY missing, malformed, or a
+            key that was published as a documentation example.
+    """
+    if not settings.NOTARY_ENABLED:
+        return
+    fix = "generate a key with scripts/generate_notary_key.py, or set NOTARY_ENABLED=false"
+    try:
+        service = SigningService()
+    except PublishedKeyError:
+        reason = "NOTARY_PRIVATE_KEY is a key that was published as a documentation example"
+    except SigningServiceError:
+        reason = ("NOTARY_PRIVATE_KEY is malformed (expected a private key of up to 64 "
+                  "hexadecimal characters, optionally prefixed with 0x)")
+    else:
+        if service.is_configured:
+            return
+        reason = "NOTARY_PRIVATE_KEY is not set"
+    raise RuntimeError(f"{NOTARY_REFUSAL_PREFIX}: {reason}; {fix}") from None
 
 
 # Singleton instance (lazy initialization)

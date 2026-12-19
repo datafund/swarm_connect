@@ -181,6 +181,7 @@ Monitoring:
 Notary signing (optional):
 - `NOTARY_ENABLED`: Enable notary signing feature (default: `false`)
 - `NOTARY_PRIVATE_KEY`: Hex-encoded Ethereum private key for signing (64 characters, no 0x prefix). Generate with `python scripts/generate_notary_key.py`
+  - With `NOTARY_ENABLED=true`, the gateway refuses to start (#779) when this key is missing, malformed, or a key published as a documentation example (refused by SHA-256 digest, #764): `signing.validate_notary_config()` runs in `lifespan` right after `validate_x402_config()`, and in the deploy check (`check_config`, exit 3). It builds the signer with the same `SigningService()` call as `get_signing_service()`, so it refuses exactly the values the first notary request would fail on, and does not cache it (the signer is still built on first use). The `RuntimeError` starts with `Refusing to start with notary enabled:` and names the setting, never the key or any part of it, with no chained exception. `SigningService` itself logs and raises only the type of a key-parsing error (`Invalid private key (UnicodeEncodeError)`), never its text, which can quote a character of the key and its position. Before, such a gateway started anyway: with a malformed or published key, `/notary/info` and `sign=notary` uploads answered 500; with no key, `/notary/info` answered 200 with `available: false` and `sign=notary` uploads answered `400 NOTARY_NOT_CONFIGURED`. Tests: `tests/test_notary_startup_check.py`
 - `NOTARY_MAX_JSON_DEPTH`: Deepest nesting of objects and arrays accepted in a `sign=notary` document (default: `64`; 1 to 1000, else startup fails). Checked on the bytes before parsing by `app/core/json_depth.py` (shared with the body-limit middleware), so a deeper document gets `400 JSON_TOO_DEEP` before payment instead of a `RecursionError` 500 (#695). A `RecursionError` while parsing or re-encoding the document is answered the same way, as a fallback. Note: eth_account's py_ecc raises the interpreter's recursion limit to 100000 at import, process-wide
   - Downloads (#707): the content-type sniff of `GET /data/{ref}` and `/data/{ref}/json` checks the same way before parsing; content nested deeper than `SNIFF_MAX_JSON_DEPTH = 1000` (a constant in `data.py`, not a setting), or that still raises `RecursionError`, is served as not JSON (`text/plain` for UTF-8) with 200, never 500. The C parser raised at about 9994 to 9998 levels, depending on how deep the call stack already is; the same on Linux and macOS
 
@@ -841,10 +842,11 @@ The `deploy` step runs `python -m app.x402.check_config` (#485) after the
 checkout and `.env` are assembled and before `docker compose stop`. It runs
 through `docker compose run --rm --no-deps -T "$BRANCH_SERVICE"`, so it uses
 the new image and the same `env_file` and `environment` as the new container.
-It calls the startup check itself (`validate_x402_config`). A configuration
-the gateway would refuse exits 3 and fails the job with `x402 configuration
-refused`. Any other failure (compose, the Docker daemon, a settings error)
-fails it with `x402 configuration check could not run`. Either way the running
+It calls the startup checks themselves (`validate_x402_config`, and, if that
+passes, the notary key check `validate_notary_config`, #779). A configuration
+the gateway would refuse exits 3 and fails the job with `x402 or notary
+configuration refused`. Any other failure (compose, the Docker daemon, a settings error)
+fails it with `x402 or notary configuration check could not run`. Either way the running
 gateway stays up, and the rest of the step (host services, Alloy) is skipped.
 
 The facilitator URL setting (`X402_FACILITATOR_URL`) must be empty or exactly
