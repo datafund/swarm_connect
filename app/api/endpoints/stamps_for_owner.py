@@ -266,8 +266,9 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
             "message": f"The gateway signer is busy ({e}). Nothing was sent and you were not charged; retry later."})
     except GnosisChainError as e:
         # Raised when createBatch was never sent (a connection that was never
-        # made, a transaction that could not be prepared, an approve whose
-        # receipt wait failed) or when it reverted: no BZZ moved, so the hold
+        # made, a failed RPC read or signing before the send (#776), a
+        # transaction that could not be prepared, an approve whose receipt
+        # wait failed) or when it reverted: no BZZ moved, so the hold
         # is given back. The caller's payment is another matter: settled, it
         # stands (#692). A createBatch whose receipt wait failed is not a
         # GnosisChainError: it raises TransactionPending above and keeps the
@@ -284,9 +285,9 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
             "code": "CREATE_BATCH_FAILED",
             "message": "The batch could not be created on chain. Try again later."})
     except BaseException:
-        # Errors not classified above, including signing, send_raw_transaction
-        # and RPC reads before the send. Whether anything reached the node is
-        # unknown here, so the hold stays and is counted as uncertain.
+        # Errors not classified above, such as a failure of
+        # send_raw_transaction itself (#775). Whether anything reached the
+        # node is unknown here, so the hold stays and is counted as uncertain.
         metrics.gateway_spend_uncertain_bzz_total.labels(operation="for-owner").inc(cost_bzz)
         raise
 

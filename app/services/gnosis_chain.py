@@ -227,7 +227,14 @@ class GnosisChainClient:
             from eth_account import Account
             self._w3 = Web3(Web3.HTTPProvider(self._rpc_url))
             self._acct = Account.from_key(self._private_key)
-        if not self._w3.is_connected():
+        try:
+            connected = self._w3.is_connected()
+        except Exception as e:
+            # is_connected() returns False only for an OSError; a malformed
+            # response raises. Nothing is sent before this check (#776).
+            raise GnosisChainError(
+                f"cannot connect to Gnosis RPC (chain_id {self._chain_id}): {exc_text(e)}") from e
+        if not connected:
             raise GnosisChainError(f"cannot connect to Gnosis RPC (chain_id {self._chain_id})")
         return self._w3, self._acct
 
@@ -258,8 +265,13 @@ class GnosisChainClient:
         return self._send(w3, acct, tx, timeout)
 
     def _send(self, w3, acct, tx, timeout: float = RECEIPT_TIMEOUT_SECONDS) -> Any:
-        signed = acct.sign_transaction(tx)
-        raw = getattr(signed, "raw_transaction", None) or getattr(signed, "rawTransaction")
+        try:
+            signed = acct.sign_transaction(tx)
+            raw = getattr(signed, "raw_transaction", None) or getattr(signed, "rawTransaction")
+        except Exception as e:
+            # Not sent (#776). A failure of send_raw_transaction below is
+            # another matter: the transaction may have reached the node (#775).
+            raise GnosisChainError(f"could not sign transaction: {exc_text(e)}") from e
         txh = w3.eth.send_raw_transaction(raw)
         try:
             receipt = w3.eth.wait_for_transaction_receipt(txh, timeout=timeout)
@@ -294,7 +306,13 @@ class GnosisChainClient:
             # request would time out behind it too, and each be answered 202
             # and charged for a batch that may never mine. Refuse instead, with
             # nothing sent, until it confirms or is replaced.
-            _refuse_if_unconfirmed(w3, acct)
+            try:
+                _refuse_if_unconfirmed(w3, acct)
+            except GnosisChainError:
+                raise
+            except Exception as e:
+                # The nonce reads failed: nothing was sent (#776).
+                raise GnosisChainError(f"could not read the signer's nonces: {exc_text(e)}") from e
 
             deadline = time.monotonic() + RECEIPT_TIMEOUT_SECONDS
             try:
@@ -344,7 +362,11 @@ class GnosisChainClient:
         """
         largest = max(total_cost, int(settings.STAMP_FOR_OTHERS_MAX_BZZ * PLUR_PER_BZZ))
         target = largest * APPROVE_BUFFER_BATCHES
-        allowance = bzz.functions.allowance(acct.address, postage_addr).call()
+        try:
+            allowance = bzz.functions.allowance(acct.address, postage_addr).call()
+        except Exception as e:
+            # Nothing sent yet: the approve, if any, comes after (#776).
+            raise GnosisChainError(f"could not read the allowance: {exc_text(e)}") from e
         if allowance < target // 2:
             receipt = self._build_and_send(w3, acct, bzz.functions.approve(postage_addr, target),
                                            timeout=max(deadline - time.monotonic(), 1))
