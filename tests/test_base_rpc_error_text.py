@@ -45,6 +45,10 @@ ERRORS = [
     ("float_code", {"code": -32000.5, "message": MARKER}, None),
     ("bool_code", {"code": True, "message": MARKER}, None),
     ("huge_code", {"code": 10 ** 40, "message": MARKER}, None),
+    ("max_int32_code", {"code": 2 ** 31 - 1, "message": MARKER}, 2 ** 31 - 1),
+    ("min_int32_code", {"code": -2 ** 31, "message": MARKER}, -2 ** 31),
+    ("above_int32_code", {"code": 2 ** 31, "message": MARKER}, None),
+    ("below_int32_code", {"code": -2 ** 31 - 1, "message": MARKER}, None),
     ("huge_message", {"code": -32603, "message": (MARKER + " ") * 50_000}, -32603),
     ("nested_message", {"code": -32000, "message": {"inner": MARKER}}, -32000),
     ("string_error", f"rate limited {MARKER}", None),
@@ -62,10 +66,12 @@ def _rpc(monkeypatch):
     base_balance.clear_balance_cache()
 
 
-def _answer(monkeypatch, body):
-    """Answer the balance read's POST with this JSON body."""
+def _answer(monkeypatch, body=None, raw=None):
+    """Answer the balance read's POST with this JSON body, or these raw bytes."""
+    content = raw if raw is not None else json.dumps(body).encode()
+
     def handler(request):
-        return httpx2.Response(200, content=json.dumps(body).encode(),
+        return httpx2.Response(200, content=content,
                                headers={"content-type": "application/json"})
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     monkeypatch.setattr(base_balance, "get_client", lambda: client)
@@ -115,7 +121,9 @@ async def test_rpc_error_text_is_not_logged_or_shown(monkeypatch, caplog, error,
     assert body["x402"]["base_wallet"]["fetched"] is False
 
 
-@pytest.mark.parametrize("value", [f"0xZZ{MARKER}", f"not hex {MARKER}", {"v": MARKER}, [MARKER], None, 12])
+@pytest.mark.parametrize("value", [f"0xZZ{MARKER}", f"not hex {MARKER}", {"v": MARKER}, [MARKER], None, 12,
+                                   # a uint256 has at most 64 hex digits; no digits; a trailing newline
+                                   "0x" + "f" * 65, "0x", "0x1\n"])
 @pytest.mark.asyncio
 async def test_bad_result_text_is_not_logged_or_shown(monkeypatch, caplog, value):
     client = _answer(monkeypatch, {"jsonrpc": "2.0", "id": 1, "result": value})
@@ -147,6 +155,28 @@ async def test_odd_answer_shape_text_is_not_logged(monkeypatch, caplog, body):
     assert result["fetched"] is False
     assert "Invalid RPC response" in _failure_line(caplog)
     assert MARKER not in caplog.text
+
+
+# The BOM makes json decoding read UTF-16; an odd length makes that a
+# UnicodeDecodeError ("can't decode byte 0x21 ... truncated data").
+@pytest.mark.parametrize("raw", [b"\xff\xfe" + MARKER.encode() + b"!", f"<html>{MARKER}</html>".encode()],
+                         ids=["utf16_guess", "html"])
+@pytest.mark.asyncio
+async def test_body_that_is_not_json_is_not_quoted(monkeypatch, caplog, raw):
+    """json decoding guesses UTF-16 from a BOM, and its UnicodeDecodeError
+    quotes a server byte; a parse error can quote the body. Neither is logged."""
+    client = _answer(monkeypatch, raw=raw)
+    caplog.set_level(logging.DEBUG)
+    try:
+        result = await base_balance.check_base_eth_balance()
+    finally:
+        await client.aclose()
+
+    assert result["fetched"] is False
+    assert _failure_line(caplog).endswith("Exception: Invalid RPC response: not JSON")
+    assert MARKER not in caplog.text
+    assert MARKER not in json.dumps(result)
+    assert MARKER not in json.dumps(_health(monkeypatch, result))
 
 
 @pytest.mark.asyncio

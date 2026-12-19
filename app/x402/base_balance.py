@@ -61,7 +61,12 @@ async def _get_eth_balance_from_rpc(address: str) -> int:
     )
     response.raise_for_status()
 
-    result = response.json()
+    try:
+        result = response.json()
+    except ValueError:
+        # JSONDecodeError can quote the body's position and UnicodeDecodeError
+        # (json guesses UTF-16 from a BOM) a server byte; both are ValueErrors.
+        raise Exception("Invalid RPC response: not JSON") from None
     # The RPC server's text (an error's message and data, or a "result" that
     # is not a quantity) never goes into the exception: the caller logs it,
     # and the container log reaches the public deploy log. That text is
