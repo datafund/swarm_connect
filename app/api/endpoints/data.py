@@ -59,7 +59,8 @@ from app.services.provenance import (
     get_provenance_service,
     DocumentValidationError,
     DocumentTooDeepError,
-    NotaryNotEnabledError
+    NotaryNotEnabledError,
+    SignedDocumentTooLargeError
 )
 from app.services.signing import NotConfiguredError
 from app.services.metrics import (
@@ -679,21 +680,13 @@ async def upload_data(
         if sign == "notary":
             try:
                 provenance_service = get_provenance_service()
-                signed_doc = provenance_service.sign_document(data_bytes)
+                # Signing re-serialises the document, so the stored bytes can
+                # outgrow the file checked above: hold them to the same limit,
+                # while writing, so the oversized document is never built (#778).
+                signed_doc = provenance_service.sign_document(data_bytes, max_bytes=max_size)
                 data_bytes = signed_doc.raw_json.encode('utf-8')
                 content_type = "application/json"  # Signed documents are always JSON
                 logger.info(f"Document signed by notary, signatures count: {len(signed_doc.signatures)}")
-                # Signing re-serialises the document, so the stored bytes can
-                # outgrow the file checked above: hold them to the same limit.
-                if len(data_bytes) > max_size:
-                    raise HTTPException(
-                        status_code=413,
-                        detail={
-                            "code": "FILE_TOO_LARGE",
-                            "message": f"Signed document exceeds maximum size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
-                            "max_size_mb": settings.MAX_UPLOAD_SIZE_MB
-                        }
-                    )
                 # Counted once the signed document is stored, below: a success
                 # counted here, before the upload, let the Notarized Share KPI
                 # exceed 100% whenever a signed upload then failed (#518).
@@ -716,6 +709,17 @@ async def upload_data(
                         "code": "NOTARY_NOT_CONFIGURED",
                         "message": str(e),
                         "suggestion": "Set NOTARY_PRIVATE_KEY to configure the notary signing key"
+                    }
+                )
+            except SignedDocumentTooLargeError:
+                # Before settle_payment, so a refused document is never charged.
+                notary_signatures_total.labels(status="error").inc()
+                raise HTTPException(
+                    status_code=413,
+                    detail={
+                        "code": "FILE_TOO_LARGE",
+                        "message": f"Signed document exceeds maximum size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
+                        "max_size_mb": settings.MAX_UPLOAD_SIZE_MB
                     }
                 )
             except DocumentTooDeepError as e:

@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.main import app
-from app.services.provenance import ProvenanceService
+from app.services.metrics import notary_signatures_total, uploads_total
+from app.services.provenance import ProvenanceService, SignedDocumentTooLargeError
 from app.services.signing import SigningService
 from app.x402.dependency import require_x402_payment
 from app.x402.middleware import X402Middleware
@@ -86,7 +87,7 @@ def _fixed_time_service():
     service = _service()
     sign = service.sign_document
     at = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc)
-    service.sign_document = lambda raw, timestamp=None: sign(raw, at)
+    service.sign_document = lambda raw, timestamp=None, **kw: sign(raw, at, **kw)
     return service
 
 
@@ -200,3 +201,136 @@ def test_paid_signed_document_over_the_limit_is_not_charged(x402_on, monkeypatch
     fac.settle.assert_not_awaited()
     assert "X-Payment-Status" not in r.headers
     upload.assert_not_awaited()
+
+
+# --- #778: the signed document is bounded while it is serialised -------------
+
+LIMIT = 1024 * 1024  # MAX_UPLOAD_SIZE_MB=1
+
+
+def _count_indented_output(monkeypatch):
+    """Count the characters the indented JSON encoder produces.
+
+    Signing writes the stored document with indent=2, and every indented
+    json.dumps goes through JSONEncoder.iterencode; the compact canonical form
+    and the JSON responses do not use indent, so they are not counted.
+    """
+    produced = {"chars": 0}
+    original = json.JSONEncoder.iterencode
+
+    def counting(self, o, _one_shot=False):
+        chunks = original(self, o, _one_shot)
+        if self.indent is None:
+            return chunks
+
+        def tally():
+            for chunk in chunks:
+                produced["chars"] += len(chunk)
+                yield chunk
+        return tally()
+
+    monkeypatch.setattr(json.JSONEncoder, "iterencode", counting)
+    return produced
+
+
+def _counter(metric, status):
+    return metric.labels(status=status)._value.get()
+
+
+def _sign_upload(monkeypatch, body):
+    monkeypatch.setattr(settings, "NOTARY_ENABLED", True)
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE_MB", 1)
+    monkeypatch.setattr(settings, "X402_ENABLED", False)
+    upload = AsyncMock(return_value="b" * 64)
+    with patch("app.api.endpoints.data.get_provenance_service", return_value=_service()), \
+         patch("app.api.endpoints.data.upload_data_to_swarm", upload):
+        r = TestClient(app).post(
+            f"/api/v1/data/?stamp_id={VALID_STAMP_ID}&sign=notary",
+            files={"file": ("doc.json", io.BytesIO(body), "application/json")},
+        )
+    return r, upload
+
+
+def test_deep_body_near_the_limit_is_refused_before_it_is_fully_serialised(monkeypatch):
+    # About 1 MB in, about 60 MB once indented: the refusal must come while
+    # writing, not after the whole document has been built.
+    body = _nested_document(depth=60, leaves=500_000)
+    assert LIMIT - 64 * 1024 < len(body) < LIMIT
+    produced = _count_indented_output(monkeypatch)
+
+    r, upload = _sign_upload(monkeypatch, body)
+
+    assert r.status_code == 413, r.text
+    detail = r.json()["detail"]
+    assert detail == {
+        "code": "FILE_TOO_LARGE",
+        "message": "Signed document exceeds maximum size of 1 MB.",
+        "max_size_mb": 1,
+    }
+    upload.assert_not_awaited()
+    # Writing stopped just past the limit: at most one more chunk, which here
+    # is one indented line.
+    assert LIMIT < produced["chars"] <= LIMIT + 1024, produced["chars"]
+
+
+def test_refused_signed_document_counts_once_as_notary_and_upload_error(monkeypatch):
+    notary_before = _counter(notary_signatures_total, "error")
+    uploads_before = _counter(uploads_total, "error")
+    success_before = _counter(notary_signatures_total, "success")
+
+    r, _ = _sign_upload(monkeypatch, _nested_document(depth=60, leaves=20000))
+
+    assert r.status_code == 413
+    assert _counter(notary_signatures_total, "error") == notary_before + 1
+    assert _counter(uploads_total, "error") == uploads_before + 1
+    assert _counter(notary_signatures_total, "success") == success_before
+
+
+def test_stored_bytes_are_the_indented_document_as_before(monkeypatch):
+    # Byte for byte what json.dumps(indent=2) of the signed document gives,
+    # including the \u escapes of non-ASCII text.
+    body = json.dumps({
+        "data": {"name": "žaba \U0001f438", "n": [1, 2.5, None, True], "nested": {"k": "v"}},
+        "signatures": [{"type": "other"}],
+        "extra": "kept",
+    }).encode()
+    r, upload = _sign_upload(monkeypatch, body)
+    assert r.status_code == 200, r.text
+    sent = upload.await_args.kwargs["data"]
+    assert sent == json.dumps(json.loads(sent), indent=2).encode("utf-8")
+    assert sent.startswith(b'{\n  "data": {\n    "name": "\\u017eaba \\ud83d\\udc38",')
+
+
+class TestBoundedSigning:
+    """ProvenanceService.sign_document(max_bytes=...) directly."""
+
+    TIMESTAMP = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    RAW = json.dumps({"data": {"b": [1, {"c": "é"}], "a": 2}, "signatures": []}).encode()
+
+    @pytest.fixture
+    def service(self, monkeypatch):
+        monkeypatch.setattr(settings, "NOTARY_ENABLED", True)
+        return _service()
+
+    def test_unbounded_output_is_the_indented_document(self, service):
+        signed = service.sign_document(self.RAW, self.TIMESTAMP)
+        expected = dict(json.loads(self.RAW))
+        expected["signatures"] = signed.signatures
+        assert signed.raw_json == json.dumps(expected, indent=2)
+
+    def test_output_exactly_at_the_limit_is_kept(self, service):
+        full = service.sign_document(self.RAW, self.TIMESTAMP).raw_json
+        signed = service.sign_document(self.RAW, self.TIMESTAMP, max_bytes=len(full))
+        assert signed.raw_json == full
+
+    def test_output_one_byte_over_the_limit_is_refused(self, service):
+        full = service.sign_document(self.RAW, self.TIMESTAMP).raw_json
+        with pytest.raises(SignedDocumentTooLargeError):
+            service.sign_document(self.RAW, self.TIMESTAMP, max_bytes=len(full) - 1)
+
+    def test_refusal_stops_the_writer_early(self, service, monkeypatch):
+        raw = _nested_document(depth=60, leaves=20000)  # about 2.5 MB indented
+        produced = _count_indented_output(monkeypatch)
+        with pytest.raises(SignedDocumentTooLargeError):
+            service.sign_document(raw, self.TIMESTAMP, max_bytes=64 * 1024)
+        assert 64 * 1024 < produced["chars"] <= 64 * 1024 + 1024, produced["chars"]

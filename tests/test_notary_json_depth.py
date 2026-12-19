@@ -97,17 +97,18 @@ class TestValidateDocument:
 
     @pytest.mark.parametrize("call", ["canonical", "indented"])
     def test_recursion_error_while_encoding_is_too_deep(self, service, notary_on, call):
-        # Both json.dumps calls in sign_document: the canonical one hashed for
-        # the signature, and json.dumps(indent=2) of the signed document,
-        # which uses the pure-Python encoder and recurses once per level.
-        real_dumps = json.dumps
+        # Both encodings in sign_document: the canonical json.dumps hashed for
+        # the signature, and the indented signed document, written through
+        # JSONEncoder(indent=2).iterencode (#778), which uses the pure-Python
+        # encoder and recurses once per level.
+        real_iterencode = json.JSONEncoder.iterencode
 
-        def dumps(*args, **kwargs):
-            if ("indent" in kwargs) == (call == "indented"):
+        def iterencode(self, o, _one_shot=False):
+            if (self.indent is not None) == (call == "indented"):
                 raise RecursionError
-            return real_dumps(*args, **kwargs)
+            return real_iterencode(self, o, _one_shot)
 
-        with patch("app.services.provenance.json.dumps", side_effect=dumps):
+        with patch.object(json.JSONEncoder, "iterencode", iterencode):
             with pytest.raises(DocumentTooDeepError):
                 service.sign_document(document(3))
 
