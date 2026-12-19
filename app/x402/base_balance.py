@@ -9,6 +9,7 @@ gateway_base_eth_balance gauge, and never degrades /health, fires an alert or
 blocks a request. There are no thresholds.
 """
 import logging
+import re
 import time
 from typing import Dict, Any, Optional
 
@@ -61,14 +62,32 @@ async def _get_eth_balance_from_rpc(address: str) -> int:
     response.raise_for_status()
 
     result = response.json()
+    # The RPC server's text (an error's message and data, or a "result" that
+    # is not a quantity) never goes into the exception: the caller logs it,
+    # and the container log reaches the public deploy log. That text is
+    # unbounded and can quote the request, name the provider or carry a key
+    # (#711). Only the integer error code is kept.
+    if not isinstance(result, dict):
+        raise Exception("Invalid RPC response: not a JSON object")
     if "error" in result:
-        raise Exception(f"RPC error: {result['error']}")
+        raise Exception(f"RPC error{_rpc_error_code_text(result['error'])}")
+    value = result.get("result")
+    if not isinstance(value, str) or not _HEX_QUANTITY.fullmatch(value):
+        raise Exception("Invalid RPC response: 'result' is not a hex quantity")
+    return int(value, 16)
 
-    if "result" not in result:
-        raise Exception(f"Invalid RPC response: missing 'result' field")
 
-    # Convert hex to int
-    return int(result["result"], 16)
+# A JSON-RPC quantity: 0x and at most 64 hex digits (a uint256).
+_HEX_QUANTITY = re.compile(r"0x[0-9a-fA-F]{1,64}")
+
+
+def _rpc_error_code_text(error) -> str:
+    """" (code N)" for a JSON-RPC error object whose code is a 32-bit integer
+    (JSON-RPC codes are), otherwise "". Nothing else of the error is used."""
+    code = error.get("code") if isinstance(error, dict) else None
+    if type(code) is int and -2 ** 31 <= code < 2 ** 31:
+        return f" (code {code})"
+    return ""
 
 
 def _get_cached_balance() -> Optional[int]:
