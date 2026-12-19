@@ -68,8 +68,8 @@ each time. Now the header is read only when the direct peer is in
 peer); from any other peer it is ignored and the peer is the caller. Such a
 request is logged once per peer (up to 256 peers), without the header value,
 so a list that leaves out the real proxy shows up in the logs instead of
-silently putting every caller behind it into one bucket. That the hosted peer
-is in the default list is a hypothesis, not measured on the hosts.
+silently putting every caller behind it into one bucket. On the hosted deployment
+the peer was checked to be the Docker bridge gateway, inside the default list.
 
 ## The scheme, under the same rule (#721)
 
