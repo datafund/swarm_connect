@@ -18,7 +18,8 @@ import pytest
 import requests
 from fastapi.testclient import TestClient
 from web3._utils.encoding import FriendlyJsonSerde
-from web3.exceptions import ContractLogicError, Web3RPCError
+from web3._utils.validation import validate_rpc_response_and_raise_if_error
+from web3.exceptions import ContractLogicError, TimeExhausted, Web3RPCError
 
 from app.api.endpoints import stamps_for_owner as ep
 from app.core.config import settings
@@ -67,9 +68,20 @@ def _connection_error():
     return _CONNECTION_ERROR[0]
 
 
+def _bad_response():
+    """web3's BadResponseFormat, which quotes the node's whole raw response."""
+    try:
+        validate_rpc_response_and_raise_if_error(
+            {"id": 1, "result": f"{MARKER} {PLANTED}"}, None)
+    except Exception as e:
+        return e
+    raise AssertionError("the response was accepted")
+
+
 ERRORS = {
     "http_error": (_http_error, "HTTPError: HTTP 429"),
     "connection_error": (_connection_error, "ConnectionError"),
+    "bad_response": (_bad_response, "BadResponseFormat"),
 }
 
 
@@ -109,6 +121,26 @@ def test_exc_text_of_a_web3_rpc_error_keeps_only_its_code():
 
 def test_exc_text_of_a_revert_is_its_type():
     assert exc_text(ContractLogicError(f"execution reverted: {MARKER}", data="0x")) == "ContractLogicError"
+
+
+def test_exc_text_of_any_web3_error_is_its_type():
+    """Fail-closed for the whole family, not a list of classes that quote the node."""
+    e = _bad_response()
+    assert MARKER in str(e)  # the premise
+    assert exc_text(e) == "BadResponseFormat"
+    assert exc_text(TimeExhausted(f"{MARKER} not in chain")) == "TimeExhausted"
+
+
+def test_exc_text_without_requests_or_web3_rpc_error(monkeypatch):
+    """web3 6 has no Web3RPCError; a missing class must match nothing, not raise."""
+    from app.services import http_client
+    monkeypatch.setattr(http_client, "_Web3RPCError", None)
+    rpc = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32005, "message": MARKER}}
+    assert exc_text(Web3RPCError(MARKER, rpc_response=rpc)) == "Web3RPCError"
+    monkeypatch.setattr(http_client, "_Web3Error", None)
+    monkeypatch.setattr(http_client, "_RequestsError", None)
+    monkeypatch.setattr(http_client, "_RequestsHTTPError", None)
+    assert exc_text(ValueError("no reference")) == "ValueError: no reference"
 
 
 def test_exc_text_of_web3s_json_decode_error_drops_the_body():

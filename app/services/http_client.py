@@ -36,8 +36,20 @@ from typing import Optional, Set
 from urllib.parse import urljoin
 
 import httpx2
-import requests
-from web3.exceptions import ContractLogicError, Web3RPCError
+
+# The Gnosis chain client's errors (#708). Both come with web3, but
+# requirements.txt allows web3 6, which has no Web3RPCError, so neither import
+# may stop this module from loading. A missing class matches nothing.
+try:
+    from requests import HTTPError as _RequestsHTTPError, RequestException as _RequestsError
+except ImportError:  # pragma: no cover - requests comes with web3
+    _RequestsHTTPError = _RequestsError = None
+try:
+    import web3.exceptions as _web3_exceptions
+except ImportError:  # pragma: no cover - web3 is a direct requirement
+    _web3_exceptions = None
+_Web3Error = getattr(_web3_exceptions, "Web3Exception", None)
+_Web3RPCError = getattr(_web3_exceptions, "Web3RPCError", None)
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +99,10 @@ def exc_text(e: BaseException) -> str:
       "<status> <reason> for url: <full URL>", and the URL is GNOSIS_RPC_URL.
       Every other requests error (ConnectionError, Timeout, ...) gives only
       its type: its str() quotes the URL's path and query.
-    - web3's Web3RPCError gives "Web3RPCError: RPC error <code>", without the
-      node's message; a ContractLogicError (a revert) gives only its type.
+    - Every web3 exception gives only its type, since many quote the node
+      (BadResponseFormat holds its whole raw response, a ContractLogicError
+      its revert text); a Web3RPCError adds its JSON-RPC error code:
+      "Web3RPCError: RPC error <code>", without the node's message.
     - JSONDecodeError gives its line and column: web3 re-raises one with the
       RPC's whole response body in its message.
     Every other exception keeps its message.
@@ -97,17 +111,18 @@ def exc_text(e: BaseException) -> str:
     if isinstance(e, httpx2.HTTPStatusError):
         status = getattr(getattr(e, "response", None), "status_code", None)
         return f"{name}: HTTP {status}" if status is not None else name
-    if isinstance(e, requests.RequestException):
-        status = getattr(e.response, "status_code", None)
-        if isinstance(e, requests.HTTPError) and isinstance(status, int):
+    if _RequestsError is not None and isinstance(e, _RequestsError):
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if isinstance(e, _RequestsHTTPError) and isinstance(status, int):
             return f"{name}: HTTP {status}"
         return name
-    if isinstance(e, Web3RPCError):
-        response = getattr(e, "rpc_response", None)
-        error = response.get("error") if isinstance(response, dict) else None
-        code = error.get("code") if isinstance(error, dict) else None
-        return f"{name}: RPC error {code}" if isinstance(code, int) else name
-    if isinstance(e, ContractLogicError):
+    if _Web3Error is not None and isinstance(e, _Web3Error):
+        if _Web3RPCError is not None and isinstance(e, _Web3RPCError):
+            response = getattr(e, "rpc_response", None)
+            error = response.get("error") if isinstance(response, dict) else None
+            code = error.get("code") if isinstance(error, dict) else None
+            if isinstance(code, int):
+                return f"{name}: RPC error {code}"
         return name
     if isinstance(e, json.JSONDecodeError):
         return f"{name} at line {e.lineno} column {e.colno}"
