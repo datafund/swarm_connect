@@ -28,6 +28,7 @@ is still serving have finished. Call sites take the client from get_client()
 for each request, so they move to the new one on their next call.
 """
 import asyncio
+import json
 import logging
 import math
 import time
@@ -35,6 +36,8 @@ from typing import Optional, Set
 from urllib.parse import urljoin
 
 import httpx2
+import requests
+from web3.exceptions import ContractLogicError, Web3RPCError
 
 logger = logging.getLogger(__name__)
 
@@ -78,12 +81,36 @@ def exc_text(e: BaseException) -> str:
     - ProtocolError (RemoteProtocolError, LocalProtocolError) and
       DecodingError give only the type ("illegal status line: <server
       bytes>"), except httpcore2's fixed "Server disconnected" messages.
+    The Gnosis chain client's web3 HTTPProvider is built on requests, whose
+    errors are shortened the same way (#708):
+    - requests' HTTPError gives "HTTPError: HTTP <status>"; its str() is
+      "<status> <reason> for url: <full URL>", and the URL is GNOSIS_RPC_URL.
+      Every other requests error (ConnectionError, Timeout, ...) gives only
+      its type: its str() quotes the URL's path and query.
+    - web3's Web3RPCError gives "Web3RPCError: RPC error <code>", without the
+      node's message; a ContractLogicError (a revert) gives only its type.
+    - JSONDecodeError gives its line and column: web3 re-raises one with the
+      RPC's whole response body in its message.
     Every other exception keeps its message.
     """
     name = type(e).__name__
     if isinstance(e, httpx2.HTTPStatusError):
         status = getattr(getattr(e, "response", None), "status_code", None)
         return f"{name}: HTTP {status}" if status is not None else name
+    if isinstance(e, requests.RequestException):
+        status = getattr(e.response, "status_code", None)
+        if isinstance(e, requests.HTTPError) and isinstance(status, int):
+            return f"{name}: HTTP {status}"
+        return name
+    if isinstance(e, Web3RPCError):
+        response = getattr(e, "rpc_response", None)
+        error = response.get("error") if isinstance(response, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        return f"{name}: RPC error {code}" if isinstance(code, int) else name
+    if isinstance(e, ContractLogicError):
+        return name
+    if isinstance(e, json.JSONDecodeError):
+        return f"{name} at line {e.lineno} column {e.colno}"
     message = str(e)
     if isinstance(e, (httpx2.ProtocolError, httpx2.DecodingError)) and message not in _FIXED_PROTOCOL_MESSAGES:
         return name
