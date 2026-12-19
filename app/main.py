@@ -37,6 +37,11 @@ async def lifespan(app: FastAPI):
     # paired with the public test-network facilitator (#370).
     from app.x402.facilitator import check_facilitator_v2_support, validate_x402_config
     validate_x402_config()
+    # Refuse to start with the notary enabled and a key that is missing,
+    # malformed or a published example (#779). It was loaded on the first
+    # notary request, so such a gateway started and answered 500 there.
+    from app.services import signing
+    signing.validate_notary_config()
     # With x402 v2 enabled, the facilitator must list v2 exact on the network
     # in /supported, or the gateway does not start (#608, D3 in #596).
     await check_facilitator_v2_support()
