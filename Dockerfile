@@ -60,8 +60,7 @@ USER app
 # replace the client address from X-Forwarded-For, unchecked, whenever the peer
 # is in FORWARDED_ALLOW_IPS (loopback by default, widened through the
 # environment); app/core/client_ip.py is the only reader of that header (#697).
-# Side effect: uvicorn no longer takes the scheme from X-Forwarded-Proto either,
-# so on a deployment whose proxy connects over loopback the trailing-slash 307
-# redirects (e.g. /api/v1/chunks, /api/v1/stamps) point to http:// (#721). The
-# x402 resource URL is unaffected: public_url() reads X-Forwarded-Proto itself.
+# Side effect: uvicorn no longer takes the scheme from X-Forwarded-Proto either;
+# app/middleware/forwarded_proto.py reads it instead, from a peer in
+# TRUSTED_PROXY_CIDRS only, so trailing-slash 307 redirects keep https:// (#721).
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header", "--no-proxy-headers", "--timeout-graceful-shutdown", "10"]
