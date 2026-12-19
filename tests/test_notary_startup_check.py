@@ -1,8 +1,10 @@
 """With the notary enabled, the gateway refuses to start without a usable key (#779).
 
 The key used to be loaded on the first notary request, so a missing, malformed
-or published-example key let the gateway start, and only /notary/info and
-sign=notary uploads answered 500. The lifespan and the deploy check
+or published-example key let the gateway start. With a malformed or published
+key, /notary/info and sign=notary uploads then answered 500; with no key,
+/notary/info said available: false and sign=notary answered 400
+NOTARY_NOT_CONFIGURED. The lifespan and the deploy check
 (`python -m app.x402.check_config`) now run validate_notary_config(), which
 builds the signer the same way get_signing_service() does. Its messages name
 the setting, never the value: the deploy log is public.
@@ -101,6 +103,8 @@ def test_startup_refuses_a_missing_key(notary, caplog, value):
 def test_startup_refuses_a_malformed_key(notary, caplog, name):
     msg = _refused(notary, caplog, MALFORMED_PLANTED[name])
     assert "NOTARY_PRIVATE_KEY is malformed" in msg
+    # Shorter keys are zero-padded and accepted, so "up to", not "exactly".
+    assert "up to 64 hexadecimal characters" in msg
 
 
 @pytest.mark.parametrize("value", [PUBLISHED_PLANTED, "0x" + PUBLISHED_PLANTED.upper()],

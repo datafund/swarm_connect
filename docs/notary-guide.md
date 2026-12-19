@@ -403,7 +403,7 @@ RuntimeError: Refusing to start with notary enabled: NOTARY_PRIVATE_KEY is not s
 ```
 The reason is one of:
 - `NOTARY_PRIVATE_KEY is not set`: the variable is missing or empty.
-- `NOTARY_PRIVATE_KEY is malformed (...)`: not a valid private key, for example not hexadecimal, longer than 64 characters, zero, or containing spaces.
+- `NOTARY_PRIVATE_KEY is malformed (expected a private key of up to 64 hexadecimal characters, optionally prefixed with 0x)`: not a valid private key, for example longer than 64 hexadecimal characters, zero, or containing a character that is not hexadecimal, such as a space. Shorter keys are zero-padded and accepted.
 - `NOTARY_PRIVATE_KEY is a key that was published as a documentation example`: anyone could sign with it.
 
 Solution: generate a key with `scripts/generate_notary_key.py` and set it, or set `NOTARY_ENABLED=false`. The deploy workflow runs the same check before it replaces the running gateway, so a refused key fails the deploy with `x402 or notary configuration refused` and the old gateway keeps serving.

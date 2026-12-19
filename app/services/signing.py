@@ -268,8 +268,8 @@ def validate_notary_config() -> None:
     except PublishedKeyError:
         reason = "NOTARY_PRIVATE_KEY is a key that was published as a documentation example"
     except SigningServiceError:
-        reason = ("NOTARY_PRIVATE_KEY is malformed (expected 64 hexadecimal characters, "
-                  "optionally prefixed with 0x)")
+        reason = ("NOTARY_PRIVATE_KEY is malformed (expected a private key of up to 64 "
+                  "hexadecimal characters, optionally prefixed with 0x)")
     else:
         if service.is_configured:
             return

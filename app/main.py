@@ -39,7 +39,9 @@ async def lifespan(app: FastAPI):
     validate_x402_config()
     # Refuse to start with the notary enabled and a key that is missing,
     # malformed or a published example (#779). It was loaded on the first
-    # notary request, so such a gateway started and answered 500 there.
+    # notary request, so such a gateway started: with a malformed or published
+    # key the notary routes answered 500, and with no key /notary/info said
+    # available: false and sign=notary answered 400 NOTARY_NOT_CONFIGURED.
     from app.services import signing
     signing.validate_notary_config()
     # With x402 v2 enabled, the facilitator must list v2 exact on the network
