@@ -35,7 +35,8 @@ if __name__ == "__main__":
         # app/core/client_ip.py is the only reader of X-Forwarded-For (#697);
         # uvicorn's own handling would rewrite the peer from it, unchecked,
         # whenever the peer is in FORWARDED_ALLOW_IPS (loopback by default).
-        # It also stops uvicorn reading X-Forwarded-Proto (#721).
+        # It also stops uvicorn reading X-Forwarded-Proto; the gateway's
+        # ForwardedProtoMiddleware reads it under the same trust rule (#721).
         proxy_headers=False,
         **ssl_options       # Pass SSL options if available
     )

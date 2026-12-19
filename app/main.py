@@ -328,6 +328,12 @@ app.add_middleware(
 )
 logger.info(f"CORS enabled for origins: {cors_origins}")
 
+# Scheme from the trusted proxy's X-Forwarded-Proto (#721). Added last, so it
+# runs first: every middleware above and the router's trailing-slash redirects
+# see https:// behind the TLS proxy instead of uvicorn's http (#697).
+from app.middleware.forwarded_proto import ForwardedProtoMiddleware
+app.add_middleware(ForwardedProtoMiddleware)
+
 # Add Prometheus metrics endpoint if enabled
 if settings.METRICS_ENABLED:
     from prometheus_fastapi_instrumentator import Instrumentator

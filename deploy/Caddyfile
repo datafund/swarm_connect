@@ -61,7 +61,9 @@
 	# and inside the container the peer is believed to be the Docker bridge
 	# address; both are in the default (not measured on the hosts). Only the
 	# proxy that connects to the gateway needs to be in that list, not one in
-	# front of it.
+	# front of it. Caddy also sets X-Forwarded-Proto by default; the gateway
+	# reads it under the same rule, so its trailing-slash redirects and the
+	# x402 resource URL say https:// (#721).
 	# Prometheus metrics are NOT public (#188). The endpoint exposed 146 series to
 	# anyone who asked: wallet addresses, BZZ and xDAI balances, gateway version,
 	# which features are enabled, and request volumes — a funding position, in
