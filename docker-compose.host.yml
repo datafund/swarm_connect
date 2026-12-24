@@ -70,8 +70,10 @@ services:
   # two can be upgraded one at a time (#811). Every deploy, from either branch,
   # runs `docker compose -f docker-compose.host.yml up -d`, which recreates a
   # Bee node whose version changed. So a version changed in the host override
-  # file takes effect on the next deploy of EITHER branch, and only for the
-  # node whose variable changed.
+  # file takes effect on the next deploy of EITHER branch. While BEE_DEV_VERSION
+  # is unset, bee-dev follows BEE_VERSION, so raising BEE_VERSION then moves
+  # BOTH nodes: set BEE_DEV_VERSION first (docs/mainnet-runbook.md, "Upgrade
+  # the Bee nodes one at a time").
   # ------------------------------------------------------------------------- #
   bee:
     image: ethersphere/bee:${BEE_VERSION:-2.8.1}

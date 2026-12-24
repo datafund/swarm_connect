@@ -443,7 +443,7 @@ For a nonce-0 node, every start must carry the hint. Bee 2.8.1 reads it from `BE
    ssh root@<new-host> 'install -m 0700 /root/restore_bee_keys.sh /usr/local/sbin/swarm_connect_restore_bee_keys && rm /root/restore_bee_keys.sh'
    ```
 
-   The host must be able to pull `alpine:3.20`, `ethersphere/bee:<BEE_VERSION>` and `curlimages/curl:8.10.1`.
+   The host must be able to pull `alpine:3.20`, `ethersphere/bee:<BEE_VERSION>` (and `ethersphere/bee:<BEE_DEV_VERSION>` if the host sets it) and `curlimages/curl:8.10.1`.
 1. **Do not let Bee start on the new host with an empty volume.** Bee would generate a new identity. Restore before the first deploy that has `COMPOSE_PROFILES=bee` in `/opt/swarm_connect_host.env`. If a fresh Bee already started there, stop it and confirm that its new address holds no funds. Then remove its volume:
 
    ```sh
@@ -520,6 +520,16 @@ For a nonce-0 node, every start must carry the hint. Bee 2.8.1 reads it from `BE
 - [ ] On the host, with `BEE_PASSWORD` read as in step 4: `swarm_connect_restore_bee_keys check beedrill-scratch <recorded-overlay> <recorded-ethereum-address>`. Expect `identity matches`, and note whether it prints `nonce: non-zero` or the nonce-0 `WARNING` in the private record. The check containers have `--network none`, so the two copies of the identity never meet on the network.
 - [ ] Remove the scratch volume and the fetched files: `docker volume rm beedrill-scratch && rm -rf /root/beedrill` on the gateway host. The keystore files in the volume are still encrypted with the password, but remove them anyway. On the identity holder's machine, delete the copied `bee-keys-prod-<stamp>.tar.age`.
 - [ ] Record the date, the archive name and the result in the private ops record. Do not record the identifiers in this repository.
+
+#### Upgrade the Bee nodes one at a time
+
+`bee` (production) runs `BEE_VERSION` and `bee-dev` (staging) runs `BEE_DEV_VERSION`, both set in the host override file. While `BEE_DEV_VERSION` is unset, staging follows `BEE_VERSION`, so raising `BEE_VERSION` alone upgrades both nodes.
+
+1. Back up first. The keys backup above must show a recent `verified` line for both nodes. Read the release notes of every version you skip: when one runs a one-way migration on first start, also copy the whole volume with that node stopped, because a downgrade is not possible afterwards.
+2. Staging: set `BEE_DEV_VERSION=<new>` in the host override file, then re-run the deploy from `dev`. That deploy also restarts the staging gateway briefly. Check that `/health` on staging shows `bee_node.version` at the new version and `bee_node.healthy` true, then run the staging checks.
+3. Production: set `BEE_VERSION=<new>` and re-run the deploy from `main`. Keep `BEE_DEV_VERSION` set afterwards.
+
+A version change applies on the next deploy of either branch. Do not run a `dev` and a `main` deploy at the same time while a change is pending: both run `docker compose -f docker-compose.host.yml up -d` and may try to recreate the same node.
 
 ## 5. Alerts that matter for money
 

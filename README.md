@@ -133,7 +133,7 @@ unset and the stack behaves as it always has.
 | `SWARM_BEE_API_URL_DEV` | **required** | Bee endpoint for the staging gateway |
 | `COMPOSE_PROFILES` | *(unset)* | set to `bee` to also run the bundled Bee nodes |
 | `BEE_VERSION` | `2.8.1` | Bee image tag of the production node (`bee`) |
-| `BEE_DEV_VERSION` | falls back to `BEE_VERSION` | Bee image tag of the staging node (`bee-dev`), so staging can be upgraded first. A changed version takes effect on the next deploy of either branch |
+| `BEE_DEV_VERSION` | falls back to `BEE_VERSION` | Bee image tag of the staging node (`bee-dev`), so staging can be upgraded first. A changed version takes effect on the next deploy of either branch. While it is unset, staging follows `BEE_VERSION`: set it before raising `BEE_VERSION`, or staging moves too |
 | `BEE_RPC_ENDPOINT` | *(unset)* | Gnosis RPC endpoint (required with the `bee` profile) |
 | `BEE_DEV_RPC_ENDPOINT` | falls back to `BEE_RPC_ENDPOINT` | Separate RPC for the staging node, so its chain load cannot rate-limit production |
 | `BEE_PASSWORD` / `BEE_DEV_PASSWORD` | *(unset)* | keystore passwords |
