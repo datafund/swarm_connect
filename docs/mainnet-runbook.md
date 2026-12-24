@@ -523,10 +523,15 @@ For a nonce-0 node, every start must carry the hint. Bee 2.8.1 reads it from `BE
 
 #### Upgrade the Bee nodes one at a time
 
-`bee` (production) runs `BEE_VERSION` and `bee-dev` (staging) runs `BEE_DEV_VERSION`, both set in the host override file. While `BEE_DEV_VERSION` is unset, staging follows `BEE_VERSION`, so raising `BEE_VERSION` alone upgrades both nodes.
+`bee` (production) runs `BEE_VERSION` and `bee-dev` (staging) runs `BEE_DEV_VERSION`, both set in the host env file. While `BEE_DEV_VERSION` is unset, staging follows `BEE_VERSION`, so raising `BEE_VERSION` alone upgrades both nodes.
 
-1. Back up first. The keys backup above must show a recent `verified` line for both nodes. Read the release notes of every version you skip: when one runs a one-way migration on first start, also copy the whole volume with that node stopped, because a downgrade is not possible afterwards.
-2. Staging: set `BEE_DEV_VERSION=<new>` in the host override file, then re-run the deploy from `dev`. That deploy also restarts the staging gateway briefly. Check that `/health` on staging shows `bee_node.version` at the new version and `bee_node.healthy` true, then run the staging checks.
+**Prerequisite: `BEE_DEV_VERSION` must be on `main` as well as `dev`.** Each deploy brings up the Bee nodes from its own branch's `docker-compose.host.yml`. A `main` checkout without `BEE_DEV_VERSION` renders staging on `BEE_VERSION`, so the next `main` deploy would put staging back on the old version. After a release with a one-way migration, that is a downgrade the node may not survive. Check with `git show origin/main:docker-compose.host.yml | grep BEE_DEV_VERSION` before step 2.
+
+1. Back up first.
+   - The keys backup above must show a recent `verified` line for both nodes.
+   - Every version change recreates the container, which is a restart. Do not upgrade a nonce-0 node until the nonce-0 hint is in place (see "Restore a node with its original identity on a fresh host"): the restore `check` must have printed `nonce: non-zero` for that node.
+   - Read the release notes of every version you skip. When one runs a one-way migration on first start, also copy the whole volume with that node stopped, because a downgrade is not possible afterwards.
+2. Staging: set `BEE_DEV_VERSION=<new>` in the host env file, then re-run the deploy from `dev`. That deploy also restarts the staging gateway briefly. Check that `/health` on staging shows `bee_node.version` at the new version and `bee_node.healthy` true, then run the staging checks.
 3. Production: set `BEE_VERSION=<new>` and re-run the deploy from `main`. Keep `BEE_DEV_VERSION` set afterwards.
 
 A version change applies on the next deploy of either branch. Do not run a `dev` and a `main` deploy at the same time while a change is pending: both run `docker compose -f docker-compose.host.yml up -d` and may try to recreate the same node.
