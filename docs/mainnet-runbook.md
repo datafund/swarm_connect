@@ -544,7 +544,7 @@ For a nonce-0 node, every start must carry the hint. Bee 2.8.1 reads it from `BE
       ```
 
       The archive holds the encrypted keystore, so keep it as private as the keys backup.
-   3. Run the deploy workflow on `dev` (workflow_dispatch, or re-run its latest run). It also restarts the staging gateway briefly.
+   3. Run the deploy workflow on `dev` (workflow_dispatch, or re-run its latest run). It also restarts the staging gateway briefly. The deploy brings up the Bee nodes only after the gateway steps succeed. If it fails earlier, the node stays stopped: start it again on the old version with `docker compose -f docker-compose.host.yml start bee-dev`, and take a new copy before the next attempt.
    4. Check: `/health` on staging shows `bee_node.version` at the new version and `bee_node.healthy` true; a free-tier upload and download through the staging gateway, with and without `deferred=true`; the Bee connection panels in "Gateway Overview" (#810), compared with the hour before.
 3. **Production:** the same with `BEE_VERSION`, `bee`, `swarm_connect_bee-data` and the deploy workflow on `main`. While `bee` is stopped for the copy, production uploads fail and the Bee alerts fire: pick a quiet time, or use the kill switch (section 2). Repeat the `/health` check on production. Keep `BEE_DEV_VERSION` set afterwards.
 
