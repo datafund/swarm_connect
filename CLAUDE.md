@@ -555,6 +555,7 @@ The gateway exposes a `/metrics` endpoint (Prometheus text format) when `METRICS
 - `gateway_bee_http_pool_timeouts_total` — outbound calls of the shared HTTP client (Bee API, Base RPC) that got no pool connection in time (`PoolTimeout`) (#587)
 - `gateway_bee_calls_in_flight{lane}` (scrape time) and `gateway_bee_call_rejections_total{lane}` — Bee call gate (#588); lane `user|transfer|committed|background`, plus `admission` for paid requests refused before payment
 - `gateway_health_snapshot_age_seconds` (-1 before the first) and `gateway_health_snapshot_refreshes_total{result=ok|error|timeout}` — the `/health` snapshot (#588)
+- `gateway_bee_network_available` — Bee's `networkAvailability` as `/health` reports it (#810): 1 = Available, 0 = Unavailable, -1 = not known (no snapshot yet, `Unknown`, the summary could not be built, or the snapshot is too old to trust, #589). Read at scrape time from the same snapshot through `health_snapshot.current()`, which never starts a refresh, so it makes no Bee call and cannot disagree with `/health`. -1 at startup. No alert reads it: "Bee node not healthy (public /health)" already fires on the same condition
 - `gateway_top_caller_requests{rank}` (1..`TOP_CALLERS_N`), `gateway_top_callers_distinct`, `gateway_top_callers_untracked_total` — heaviest callers in the last complete window; ranks only, never a caller (#588)
 - `gateway_bee_http_client_replacements_total{result}` — recovery checks of the shared HTTP client after repeated `PoolTimeout`s (#587): `replaced`; `replaced_unverified` (the pool could not be read, so the Bee probe alone decided); `probe_failed` (Bee did not answer on a new connection either, so the client was kept); `not_stuck` (the pool is busy, not holding leaked slots, so the client was kept)
 
@@ -595,9 +596,11 @@ Per-caller detail stays in the logs, where retention is short and access is cont
 - `bee_eth_backend_calls_*` — per JSON-RPC method (`filter_logs`, `send_transaction`, `eth_call`, `balance`, …), each its own counter rather than a label
 - `bee_eth_backend_average_block_time_seconds` — block time as the node observes it
 
+**Bee topology metrics** (#810, same scrape; kept by exact name): `bee_kademlia_currently_connected_peers`, `bee_kademlia_current_depth`, `bee_kademlia_total_outbound_connection_attempts`, `bee_kademlia_total_outbound_connection_failed_attempts`, `bee_libp2p_created_connection_count`, `bee_libp2p_connect_breaker_count`, `bee_libp2p_stream_reset_count`. Counters have no `_total` suffix (Bee serves plain Prometheus text). The names come from the Bee v2.8.1 source, not a running node: check them in Grafana after the deploy that adds them. Bee has no metric for network availability; the gateway exports `gateway_bee_network_available`. On 2026-12-24 production Bee showed "Unavailable" for hours with about 141 peers, and restarting only the Bee container cleared it; the dashboard panels "Bee Network Availability", "Bee Connected Peers and Depth" and "Bee Outbound Connections and Failures" show that case
+
 **Public /health probe** (#586, `job="swarm_connect/health_probe"`, labels `environment`, `host`, `instance` = the URL): Alloy's blackbox exporter calls each environment's public `/health` every 60 s through DNS, TLS and the reverse proxy, with an 8 s timeout, and requires status 200 and `bee_node.healthy` true in the body. Only `probe_success`, `probe_http_status_code` (0 on a timeout or connection failure), `probe_duration_seconds` and `probe_failed_due_to_regex` (1 = answered 200 but Bee not healthy) are kept. The stack also holds Synthetic Monitoring `probe_*` series for other sites, so always select on the job. Alloy runs the config of the branch deployed last (each deploy clones its own branch and recreates Alloy), so until the probe is on `main` a main deploy removes it; the probe alerts are silent with no data, and **Public health probe missing** fires instead.
 
-> Alloy keeps only `bee_eth_backend_*` and `up` from Bee's `/metrics`. Bee exposes 874 series per node; forwarding all of them would multiply Grafana Cloud ingest for no benefit. The API port is not published, so this is reachable only on the compose network.
+> Alloy keeps only `bee_eth_backend_*`, `up` and the seven topology series above from Bee's `/metrics`. Bee exposes 874 series per node; forwarding all of them would multiply Grafana Cloud ingest for no benefit. The API port is not published, so this is reachable only on the compose network.
 
 > New metrics are scraped by Grafana Alloy and remote-written to Grafana Cloud automatically once deployed (no extra wiring). Adding them as **panels** on `monitoring/provisioning/dashboards/gateway-overview.json` is a separate, deliberate step (tracked in its own issue).
 
@@ -607,7 +610,7 @@ Per-caller detail stays in the logs, where retention is short and access is cont
 Gateway containers ──/metrics──> Alloy ──remote write──> Grafana Cloud Prometheus
   (port 8000)          └─logs──>   │   ──push──────────> Grafana Cloud Loki
 Bee nodes ────────/metrics────────┘                      (dashboards + alerts)
-  (port 1633, bee_eth_backend_* only)                  │
+  (port 1633, bee_eth_backend_* + 7 topology series)   │
 Public /health URLs <──blackbox probe── Alloy ─────────┘
 ```
 
