@@ -294,17 +294,17 @@ Bee.
 What now reaches Grafana:
 
 - `gateway_bee_network_available`, from the gateway: 1 = Available,
-  0 = Unavailable, -1 = not known (no snapshot yet, Bee reports `Unknown`, or
-  the snapshot is too old to trust). It is read at scrape time from the same
+  0 = Unavailable, -1 = not known (no snapshot yet, the Bee summary could not
+  be built, Bee reports `Unknown` or no value, or the snapshot is too old to
+  trust). It is read at scrape time from the same
   snapshot `/health` serves, so it cannot disagree with `/health`. Bee itself
   has no metric for this flag.
-- Eight Bee series, kept by name in `config.alloy`:
+- Seven Bee series, kept by name in `config.alloy`:
   `bee_kademlia_currently_connected_peers`, `bee_kademlia_current_depth`,
   `bee_kademlia_total_outbound_connection_attempts`,
   `bee_kademlia_total_outbound_connection_failed_attempts`,
-  `bee_kademlia_reachability_status`, `bee_libp2p_created_connection_count`,
-  `bee_libp2p_connect_breaker_count`, `bee_libp2p_stream_reset_count`. About 8
-  series per node.
+  `bee_libp2p_created_connection_count`, `bee_libp2p_connect_breaker_count`,
+  `bee_libp2p_stream_reset_count`. About 7 series per node.
 
 **The Bee names come from the Bee v2.8.1 source**
 (`pkg/topology/kademlia/metrics.go`, `pkg/p2p/libp2p/metrics.go`), not from a

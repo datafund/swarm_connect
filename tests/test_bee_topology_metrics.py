@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -32,7 +33,6 @@ TOPOLOGY_NAMES = (
     "bee_kademlia_current_depth",
     "bee_kademlia_total_outbound_connection_attempts",
     "bee_kademlia_total_outbound_connection_failed_attempts",
-    "bee_kademlia_reachability_status",
     "bee_libp2p_created_connection_count",
     "bee_libp2p_connect_breaker_count",
     "bee_libp2p_stream_reset_count",
@@ -45,6 +45,7 @@ DROPPED_NAMES = (
     "bee_kademlia_currently_known_peers",
     "bee_kademlia_total_inbound_connections",
     "bee_kademlia_peers_reachability_status",
+    "bee_kademlia_reachability_status",
     "bee_libp2p_created_stream_count",
     "bee_libp2p_disconnect_count",
     "bee_kademlia_currently_connected_peers_extra",
@@ -103,8 +104,10 @@ def snapshot(monkeypatch):
     """Install a snapshot as the current one; restore afterwards."""
     health_snapshot.reset()
 
-    def install(node, failed=False):
-        snap = HealthSnapshot(node=node, gnosis=None, base_eth=None, x402=False, taken_at=0.0)
+    def install(node, failed=False, taken_at=None):
+        if taken_at is None:
+            taken_at = time.monotonic()
+        snap = HealthSnapshot(node=node, gnosis=None, base_eth=None, x402=False, taken_at=taken_at)
         monkeypatch.setattr(health_snapshot, "_current", snap)
         monkeypatch.setattr(health_snapshot, "_last_failure", "refresh failed" if failed else None)
         return snap
@@ -138,9 +141,10 @@ def test_gauge_is_minus_one_when_the_summary_could_not_be_built(snapshot, monkey
 
 
 def test_gauge_is_minus_one_when_the_snapshot_is_too_old(snapshot):
-    # taken_at 0.0 on the monotonic clock is far older than max_trusted_age(),
-    # and the last refresh failed, so too_old() is true for real.
-    snap = snapshot({"network_availability": "Available"}, failed=True)
+    # Older than max_trusted_age() by a margin, and the last refresh failed,
+    # so too_old() is true for real.
+    taken_at = time.monotonic() - (health_snapshot.max_trusted_age() + 60)
+    snap = snapshot({"network_availability": "Available"}, failed=True, taken_at=taken_at)
     assert health_snapshot.too_old(snap)
     assert _gauge_value() == -1
 
@@ -185,9 +189,23 @@ def test_dashboard_has_the_three_panels():
     peers = titles["Bee Connected Peers and Depth"]
     connections = titles["Bee Outbound Connections and Failures"]
     assert any(GAUGE in e for e in _exprs(availability))
+    # The lowest value across hosts: an Unavailable (0) on one host must not be
+    # hidden by Available (1) on another.
+    for expr in _exprs(availability):
+        assert expr.startswith("min by (environment)"), expr
     assert any("bee_kademlia_currently_connected_peers" in e for e in _exprs(peers))
     assert any("bee_kademlia_current_depth" in e for e in _exprs(peers))
     assert any("bee_kademlia_total_outbound_connection_failed_attempts" in e for e in _exprs(connections))
+    # Depth (about 10) on its own right axis, next to peers (about 140).
+    overrides = peers["fieldConfig"]["overrides"]
+    depth_legends = [t["legendFormat"] for t in peers["targets"] if "current_depth" in t["expr"]]
+    right = [o for o in overrides
+             if {"id": "custom.axisPlacement", "value": "right"} in o["properties"]]
+    assert right, "depth has no right-axis override"
+    assert all(re.match(o["matcher"]["options"], legend)
+               for o in right for legend in depth_legends)
+    assert not any(re.match(o["matcher"]["options"], t["legendFormat"])
+                   for o in right for t in peers["targets"] if "connected_peers" in t["expr"])
     for panel in (availability, peers, connections):
         for expr in _exprs(panel):
             assert 'environment=~\"$environment\"' in expr, expr

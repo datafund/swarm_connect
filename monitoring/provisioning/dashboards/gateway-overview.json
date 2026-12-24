@@ -493,10 +493,10 @@
       },
       {
         "id": 123, "title": "Bee Network Availability", "type": "timeseries",
-        "description": "Bee's networkAvailability as the gateway's /health reports it (gateway_bee_network_available, #810): 1 Available, 0 Unavailable, -1 not known (no snapshot yet, Bee says Unknown, or the snapshot is too old to trust). Bee exports no metric for it, so the gateway reads it from the same snapshot /health serves. While it is 0, /health reports bee_node.healthy false and 'Bee node not healthy (public /health)' fires. Compare with 'Bee Connected Peers and Depth': on 2026-12-24 production showed Unavailable for hours with a normal peer count (about 141), and restarting only the Bee container cleared it. No data before the deploy that added the gauge.",
+        "description": "Bee's networkAvailability as the gateway's /health reports it (gateway_bee_network_available, #810): 1 Available, 0 Unavailable, -1 not known (no snapshot yet, Bee says Unknown, or the snapshot is too old to trust). Bee exports no metric for it, so the gateway reads it from the same snapshot /health serves. The lowest value across hosts is shown, so an Unavailable on one host is not hidden by Available on another. While it is 0, /health reports bee_node.healthy false and 'Bee node not healthy (public /health)' fires. Compare with 'Bee Connected Peers and Depth': on 2026-12-24 production showed Unavailable for hours with a normal peer count (about 141), and restarting only the Bee container cleared it. No data before the deploy that added the gauge.",
         "gridPos": { "h": 8, "w": 8, "x": 0, "y": 171 },
         "targets": [
-          { "expr": "max by (environment) (gateway_bee_network_available{environment=~\"$environment\"})", "legendFormat": "{{environment}}" }
+          { "expr": "min by (environment) (gateway_bee_network_available{environment=~\"$environment\"})", "legendFormat": "{{environment}}" }
         ],
         "fieldConfig": { "defaults": { "unit": "short", "min": -1, "max": 1, "decimals": 0, "mappings": [{ "type": "value", "options": { "1": { "text": "Available", "color": "green" }, "0": { "text": "Unavailable", "color": "red" }, "-1": { "text": "unknown", "color": "orange" } } }], "custom": { "drawStyle": "line", "lineInterpolation": "stepAfter", "fillOpacity": 10 } } }
       },
@@ -508,7 +508,7 @@
           { "expr": "max by (environment) (bee_kademlia_currently_connected_peers{environment=~\"$environment\"})", "legendFormat": "peers: {{environment}}" },
           { "expr": "max by (environment) (bee_kademlia_current_depth{environment=~\"$environment\"})", "legendFormat": "depth: {{environment}}" }
         ],
-        "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0, "custom": { "drawStyle": "line", "lineInterpolation": "stepAfter", "fillOpacity": 10 } } }
+        "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0, "custom": { "drawStyle": "line", "lineInterpolation": "stepAfter", "fillOpacity": 10 } }, "overrides": [{ "matcher": { "id": "byRegexp", "options": "^depth: .*" }, "properties": [{ "id": "custom.axisPlacement", "value": "right" }, { "id": "custom.axisLabel", "value": "depth" }] }] }
       },
       {
         "id": 125, "title": "Bee Outbound Connections and Failures", "type": "timeseries",

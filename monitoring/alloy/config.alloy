@@ -91,11 +91,10 @@ prometheus.relabel "add_environment_main" {
 //   bee_kademlia_current_depth                    kademlia depth
 //   bee_kademlia_total_outbound_connection_attempts
 //   bee_kademlia_total_outbound_connection_failed_attempts
-//   bee_kademlia_reachability_status              one series, label = status
 //   bee_libp2p_created_connection_count           outgoing connections made
 //   bee_libp2p_connect_breaker_count              dials refused by the breaker
 //   bee_libp2p_stream_reset_count                 stream resets
-// About 8 series per node. The names are taken from the Bee v2.8.1 source
+// About 7 series per node. The names are taken from the Bee v2.8.1 source
 // (pkg/topology/kademlia/metrics.go, pkg/p2p/libp2p/metrics.go), not read
 // from a running node: check in Grafana after deploy that they exist for both
 // environments. A wrong name only leaves a panel empty. Counters carry no
@@ -118,7 +117,7 @@ prometheus.relabel "bee_main" {
   rule {
     action        = "keep"
     source_labels = ["__name__"]
-    regex         = "bee_eth_backend_.*|up|bee_kademlia_(currently_connected_peers|current_depth|total_outbound_connection_attempts|total_outbound_connection_failed_attempts|reachability_status)|bee_libp2p_(created_connection_count|connect_breaker_count|stream_reset_count)"
+    regex         = "bee_eth_backend_.*|up|bee_kademlia_(currently_connected_peers|current_depth|total_outbound_connection_attempts|total_outbound_connection_failed_attempts)|bee_libp2p_(created_connection_count|connect_breaker_count|stream_reset_count)"
   }
   rule {
     action        = "replace"
@@ -151,7 +150,7 @@ prometheus.relabel "bee_development" {
   rule {
     action        = "keep"
     source_labels = ["__name__"]
-    regex         = "bee_eth_backend_.*|up|bee_kademlia_(currently_connected_peers|current_depth|total_outbound_connection_attempts|total_outbound_connection_failed_attempts|reachability_status)|bee_libp2p_(created_connection_count|connect_breaker_count|stream_reset_count)"
+    regex         = "bee_eth_backend_.*|up|bee_kademlia_(currently_connected_peers|current_depth|total_outbound_connection_attempts|total_outbound_connection_failed_attempts)|bee_libp2p_(created_connection_count|connect_breaker_count|stream_reset_count)"
   }
   rule {
     action        = "replace"
