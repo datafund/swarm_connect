@@ -71,6 +71,15 @@ def snapshot_age() -> Optional[float]:
     return None if _current is None else _current.age()
 
 
+def current() -> Optional["HealthSnapshot"]:
+    """The current snapshot, or None. No side effects: never starts a refresh.
+
+    For readers at scrape time (gateway_bee_network_available, #810), which
+    must not trigger Bee calls. Requests use get_snapshot() or peek().
+    """
+    return _current
+
+
 def last_failure() -> Optional[str]:
     """Why the last refresh failed, as a fixed short text, or None."""
     return _last_failure

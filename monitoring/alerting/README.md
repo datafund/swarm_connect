@@ -282,6 +282,46 @@ deployed from here. Its series carry their own `job` and `probe` labels. A rule
 on them should select by `job`, like the rules above, so the two sources do not
 mix.
 
+## Bee network availability and topology (#810)
+
+On 2026-12-24 the production Bee node reported network availability
+"Unavailable" from about 04:45 UTC, after a short burst of failed connections,
+and never set it back while it held about 141 peers. **Bee node not healthy
+(public /health)** fired. Restarting only the Bee container cleared it. Grafana
+could not show any of it: Alloy kept only `bee_eth_backend_*` and `up` from
+Bee.
+
+What now reaches Grafana:
+
+- `gateway_bee_network_available`, from the gateway: 1 = Available,
+  0 = Unavailable, -1 = not known (no snapshot yet, Bee reports `Unknown`, or
+  the snapshot is too old to trust). It is read at scrape time from the same
+  snapshot `/health` serves, so it cannot disagree with `/health`. Bee itself
+  has no metric for this flag.
+- Eight Bee series, kept by name in `config.alloy`:
+  `bee_kademlia_currently_connected_peers`, `bee_kademlia_current_depth`,
+  `bee_kademlia_total_outbound_connection_attempts`,
+  `bee_kademlia_total_outbound_connection_failed_attempts`,
+  `bee_kademlia_reachability_status`, `bee_libp2p_created_connection_count`,
+  `bee_libp2p_connect_breaker_count`, `bee_libp2p_stream_reset_count`. About 8
+  series per node.
+
+**The Bee names come from the Bee v2.8.1 source**
+(`pkg/topology/kademlia/metrics.go`, `pkg/p2p/libp2p/metrics.go`), not from a
+running node. After the deploy that adds them, check in Grafana that each one
+exists for both `environment="main"` and `environment="development"`. A wrong
+name leaves a panel line empty and alerts on nothing.
+
+Dashboard panels: **Bee Network Availability**, **Bee Connected Peers and
+Depth**, **Bee Outbound Connections and Failures**.
+
+**No new alert rule.** A rule on `gateway_bee_network_available == 0` would
+fire for the same condition as **Bee node not healthy (public /health)**:
+`bee_node.healthy` is false whenever network availability is not "Available".
+That rule's description now says what to do. If the panels show "Unavailable"
+with a normal peer count, restart only that environment's Bee container, not
+the gateway. Uploads fail for a few minutes while Bee starts.
+
 ## Gateway logs that never reach Loki (#672)
 
 The log pipeline and the metrics pipeline in `config.alloy` are independent, so

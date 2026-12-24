@@ -591,6 +591,38 @@ def _snapshot_age() -> float:
 
 health_snapshot_age_seconds.set_function(_snapshot_age)
 
+# Bee's network availability as /health reports it (#810). Bee exports no
+# metric for it; on 2026-12-24 the production node held "Unavailable" for
+# hours with a normal peer count and Grafana could not show it. Read at scrape
+# time from the same snapshot /health reads, so the two cannot disagree and no
+# Bee call is made. 1 = Available, 0 = Unavailable, -1 = not known: no snapshot
+# yet, the Bee summary could not be built, the field is missing or "Unknown",
+# or the snapshot is too old to trust (#589).
+bee_network_available = Gauge(
+    "gateway_bee_network_available",
+    "Bee networkAvailability from the /health snapshot: 1 Available, 0 Unavailable, "
+    "-1 not known (no snapshot, Unknown, or snapshot too old)",
+)
+
+
+def _bee_network_available() -> float:
+    try:
+        from app.services import health_snapshot
+        snap = health_snapshot.current()
+        if snap is None or snap.node is None or health_snapshot.too_old(snap):
+            return -1.0
+        availability = snap.node.get("network_availability")
+        if availability == "Available":
+            return 1.0
+        if availability == "Unavailable":
+            return 0.0
+        return -1.0
+    except Exception:
+        return float("nan")
+
+
+bee_network_available.set_function(_bee_network_available)
+
 # Heaviest callers in the last complete window. The label is the RANK, never
 # the caller: who they are appears only as a keyed hash tag in the log line.
 # TOP_CALLERS_N series, all present from startup at 0.

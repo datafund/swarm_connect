@@ -68,9 +68,9 @@ prometheus.relabel "add_environment_main" {
 // else looks fine, so overall health stays green and nobody looks. Finding
 // swarm_connect#296 meant reading Bee's logs by hand, per container.
 //
-// Only the bee_eth_backend_* series are kept. Bee exposes 874 series per node
-// and almost none of them are about the chain backend; forwarding all of them
-// would multiply Grafana Cloud ingest for no benefit.
+// Only the bee_eth_backend_* series and the topology list below are kept. Bee
+// exposes 874 series per node; forwarding all of them would multiply Grafana
+// Cloud ingest for no benefit.
 //
 // `up` is kept too, so a node that stops being scraped at all is
 // distinguishable from one reporting zero errors — those look identical on a
@@ -80,6 +80,28 @@ prometheus.relabel "add_environment_main" {
 // which these components satisfy, so a stopped Bee node would have paged as a
 // downed gateway. The Gateway Status panel would likewise have shown four
 // series instead of two.
+//
+// A short list of topology series is kept as well (#810). On 2026-12-24 the
+// production Bee node reported network availability "Unavailable" after a
+// burst of failed connections and never set it back while holding ~141 peers;
+// only a restart of the Bee container cleared it. With only bee_eth_backend_*
+// kept, nothing in Grafana showed peers, depth or connection failures around
+// that time. The names below, and nothing else from Bee, are kept:
+//   bee_kademlia_currently_connected_peers        connected peers
+//   bee_kademlia_current_depth                    kademlia depth
+//   bee_kademlia_total_outbound_connection_attempts
+//   bee_kademlia_total_outbound_connection_failed_attempts
+//   bee_kademlia_reachability_status              one series, label = status
+//   bee_libp2p_created_connection_count           outgoing connections made
+//   bee_libp2p_connect_breaker_count              dials refused by the breaker
+//   bee_libp2p_stream_reset_count                 stream resets
+// About 8 series per node. The names are taken from the Bee v2.8.1 source
+// (pkg/topology/kademlia/metrics.go, pkg/p2p/libp2p/metrics.go), not read
+// from a running node: check in Grafana after deploy that they exist for both
+// environments. A wrong name only leaves a panel empty. Counters carry no
+// _total suffix because Bee serves plain Prometheus text, not OpenMetrics
+// (pkg/api/router.go, promhttp.HandlerOpts{}). Bee has no metric for network
+// availability itself; the gateway exports it as gateway_bee_network_available.
 //
 // Both nodes sit behind the `bee` compose profile. A host that does not run
 // them will log scrape failures against these targets and report up == 0,
@@ -96,7 +118,7 @@ prometheus.relabel "bee_main" {
   rule {
     action        = "keep"
     source_labels = ["__name__"]
-    regex         = "bee_eth_backend_.*|up"
+    regex         = "bee_eth_backend_.*|up|bee_kademlia_(currently_connected_peers|current_depth|total_outbound_connection_attempts|total_outbound_connection_failed_attempts|reachability_status)|bee_libp2p_(created_connection_count|connect_breaker_count|stream_reset_count)"
   }
   rule {
     action        = "replace"
@@ -129,7 +151,7 @@ prometheus.relabel "bee_development" {
   rule {
     action        = "keep"
     source_labels = ["__name__"]
-    regex         = "bee_eth_backend_.*|up"
+    regex         = "bee_eth_backend_.*|up|bee_kademlia_(currently_connected_peers|current_depth|total_outbound_connection_attempts|total_outbound_connection_failed_attempts|reachability_status)|bee_libp2p_(created_connection_count|connect_breaker_count|stream_reset_count)"
   }
   rule {
     action        = "replace"
