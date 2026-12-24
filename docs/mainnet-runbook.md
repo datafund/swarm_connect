@@ -443,7 +443,7 @@ For a nonce-0 node, every start must carry the hint. Bee 2.8.1 reads it from `BE
    ssh root@<new-host> 'install -m 0700 /root/restore_bee_keys.sh /usr/local/sbin/swarm_connect_restore_bee_keys && rm /root/restore_bee_keys.sh'
    ```
 
-   The host must be able to pull `alpine:3.20`, `ethersphere/bee:<BEE_VERSION>` and `curlimages/curl:8.10.1`.
+   The host must be able to pull `alpine:3.20`, `ethersphere/bee:<BEE_VERSION>` (and `ethersphere/bee:<BEE_DEV_VERSION>` if the host sets it) and `curlimages/curl:8.10.1`.
 1. **Do not let Bee start on the new host with an empty volume.** Bee would generate a new identity. Restore before the first deploy that has `COMPOSE_PROFILES=bee` in `/opt/swarm_connect_host.env`. If a fresh Bee already started there, stop it and confirm that its new address holds no funds. Then remove its volume:
 
    ```sh
@@ -473,7 +473,7 @@ For a nonce-0 node, every start must carry the hint. Bee 2.8.1 reads it from `BE
 
    If it prints `MISMATCH` instead (a mistyped overlay, the wrong node's archive), do not deploy on that volume: Bee may have mined and stored a nonce for the wrong target in its statestore. Remove the volume (`docker volume rm swarm_connect_bee-data`), restore again from step 3, and check with the recorded values.
 
-   This must print `identity matches`, then either `nonce: non-zero` (the original nonce is now stored in the volume) or the nonce-0 `WARNING` (see above). It uses `ethersphere/bee:${BEE_VERSION:-2.8.1}`, so export the host's `BEE_VERSION` first if it differs.
+   This must print `identity matches`, then either `nonce: non-zero` (the original nonce is now stored in the volume) or the nonce-0 `WARNING` (see above). It uses `ethersphere/bee:${BEE_VERSION:-2.8.1}`, so export the host's `BEE_VERSION` first if it differs. For `swarm_connect_bee-dev-data`, export the host's `BEE_DEV_VERSION` as `BEE_VERSION` instead, when the host sets it.
 5. **Restore and check every node on the host first.** `COMPOSE_PROFILES=bee` starts both `bee` and `bee-dev`, so a node not yet restored would start on an empty volume and create a NEW identity. Repeat steps 2-4 for `swarm_connect_bee-dev-data` (node `dev`, `BEE_DEV_PASSWORD`) before going on. Then put the password into `/opt/swarm_connect_host.env` (`BEE_PASSWORD=` or `BEE_DEV_PASSWORD=`), along with the rest of the host settings (`COMPOSE_PROFILES=bee` and so on). Compose reads it from `/opt/swarm_connect/.env`, which the deploy rebuilds from `/opt/swarm_connect_host.env`, so **deploy** (re-run the deploy workflow for this host). The deploy runs `docker compose -f docker-compose.host.yml up -d`, which creates `bee` on the restored volume. If the checkout and its `.env` already exist and you cannot deploy now, this is the equivalent by hand:
 
    ```sh
@@ -520,6 +520,49 @@ For a nonce-0 node, every start must carry the hint. Bee 2.8.1 reads it from `BE
 - [ ] On the host, with `BEE_PASSWORD` read as in step 4: `swarm_connect_restore_bee_keys check beedrill-scratch <recorded-overlay> <recorded-ethereum-address>`. Expect `identity matches`, and note whether it prints `nonce: non-zero` or the nonce-0 `WARNING` in the private record. The check containers have `--network none`, so the two copies of the identity never meet on the network.
 - [ ] Remove the scratch volume and the fetched files: `docker volume rm beedrill-scratch && rm -rf /root/beedrill` on the gateway host. The keystore files in the volume are still encrypted with the password, but remove them anyway. On the identity holder's machine, delete the copied `bee-keys-prod-<stamp>.tar.age`.
 - [ ] Record the date, the archive name and the result in the private ops record. Do not record the identifiers in this repository.
+
+#### Upgrade the Bee nodes one at a time
+
+`bee` (production) runs `BEE_VERSION` and `bee-dev` (staging) runs `BEE_DEV_VERSION`, both set in the host env file. While `BEE_DEV_VERSION` is unset, staging follows `BEE_VERSION`, so raising `BEE_VERSION` alone upgrades both nodes.
+
+**Prerequisite, before every Bee version deploy: `dev` and `main` carry the same `docker-compose.host.yml`.** Both branches deploy into the same `/opt/swarm_connect` checkout, and each deploy runs `docker compose -f docker-compose.host.yml up -d` from its own branch, which recreates any host service whose rendered configuration differs. So a `dev`-only change to `bee` reaches production on a `dev` deploy, and a `main` checkout without `BEE_DEV_VERSION` puts staging back on `BEE_VERSION` on the next `main` deploy. After a release with a one-way migration, that is a downgrade the node may not survive. In an up-to-date clone on your machine (after `git fetch origin`; not the host checkout, whose refs are only as fresh as the last deploy), `git diff origin/main origin/dev -- docker-compose.host.yml` must print nothing.
+
+1. **Before changing a node's version:**
+   - The keys backup above shows a recent `verified` line for that node.
+   - Both keystore passwords are in the secret manager (section 6). The host env file must not be their only copy.
+   - The node's identity check printed `nonce: non-zero` (from the restore `check` or the drill, run for that node and kept in the private ops record; for `dev`, read `prod` as `dev` in the drill and use the recorded dev overlay and address). A version change recreates the container, which is a restart, and a nonce-0 node can come back with a different overlay. A nonce-0 node waits until `docker-compose.host.yml` passes `BEE_TARGET_NEIGHBORHOOD`.
+   - Read the release notes of every version you skip. When one runs a one-way migration on first start, copy the volume in step 3 or 4, because a downgrade is not possible afterwards.
+2. **Hold deploys.** Every push to `dev` or `main` starts a deploy, and every deploy runs `docker compose -f docker-compose.host.yml up -d`, which starts a stopped Bee node and recreates one whose version changed. From the moment a node is stopped until its checks pass (or its rollback is finished), hold merges to both branches and cancel queued deploy runs.
+3. **Staging:**
+   1. If a copy is needed, stop the node and copy its volume, still on the old version. Do not start it again.
+
+      ```sh
+      cd /opt/swarm_connect
+      docker compose -f docker-compose.host.yml stop bee-dev
+      docker run --rm -v swarm_connect_bee-dev-data:/src:ro -v /root:/dst alpine:3.20 \
+        tar -C /src -czf /dst/bee-dev-data-<date>.tar.gz .
+      ```
+
+      The archive holds the encrypted keystore, so keep it as private as the keys backup.
+   2. Set `BEE_DEV_VERSION=<new>` in the host env file.
+   3. Right away, run the deploy workflow on `dev` (workflow_dispatch, or re-run its latest run). It also restarts the staging gateway briefly, and it starts the node on the new version, so the old version never runs after the copy.
+   4. If the deploy fails before the node is recreated (a failed gateway step, or an image that cannot be pulled), the node stays stopped: put the old version back in the host env file, then start the node with `docker compose -f docker-compose.host.yml start bee-dev`, and take a new copy before the next attempt.
+   5. Check: `/health` on staging shows `bee_node.version` at the new version and `bee_node.healthy` true; a free-tier upload and download through the staging gateway, with and without `deferred=true`; the Bee connection panels in "Gateway Overview" (#810), compared with the hour before.
+4. **Production:** the same with `BEE_VERSION`, `bee`, `swarm_connect_bee-data` and the deploy workflow on `main`. Production uploads fail and the Bee alerts fire from the stop until the `main` deploy has started `bee` on the new version: the copy plus the whole deploy run (tests, image build, a production gateway restart). Pick a quiet time, or use the kill switch (section 2). Repeat the `/health` check on production. Keep `BEE_DEV_VERSION` set afterwards.
+
+**Rollback** (only if the new version fails before you go on; deploys still held). First set the old version back in the host env file, so a deploy in the middle cannot start the new version again. Then, staging shown (for production use `bee` and `swarm_connect_bee-data`):
+
+```sh
+cd /opt/swarm_connect
+docker compose -f docker-compose.host.yml rm -sf bee-dev
+docker run --rm -v swarm_connect_bee-dev-data:/dst alpine:3.20 find /dst -mindepth 1 -delete
+docker run --rm -v swarm_connect_bee-dev-data:/dst -v /root:/a:ro alpine:3.20 \
+  tar -C /dst -xzf /a/bee-dev-data-<date>.tar.gz
+```
+
+Then run that branch's deploy workflow. If that deploy fails before its Bee step, run it again. Do not bring a node up by hand with `docker compose ... up` from `/opt/swarm_connect`: the compose env file there is rebuilt from the host env file only by a deploy, so it still holds the new version, and `up` would start the new version on the restored copy. (`start`, as in step 3.4, reuses the existing container and its old image, so it is safe.) Only if no deploy can run (runner offline, a step that keeps failing) and the node must come back: use the by-hand equivalent from restore step 5, appending the old version line from the host env file to the compose env file in `/opt/swarm_connect`. Then confirm with `docker compose -f docker-compose.host.yml config --images` that the node renders the old version, and only then run `docker compose -f docker-compose.host.yml up -d <node>`. The next deploy rebuilds that file. Never let a deploy run between the `rm -sf` and the end of the extract: on an empty volume, Bee creates a new identity. The restore rewinds the node's stamp bucket counters and chequebook state to the copy, so anything stamped or paid on the new version is forgotten: after a rollback, upload only to new batches (the same rule as step 6 of the restore).
+
+A version change applies on the next deploy of either branch. Do not run a `dev` and a `main` deploy at the same time while a change is pending: both use `/opt/swarm_connect`, and both run `docker compose -f docker-compose.host.yml up -d`.
 
 ## 5. Alerts that matter for money
 
