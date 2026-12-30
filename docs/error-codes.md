@@ -226,8 +226,8 @@ These come back as 400 when an upload fails because of its stamp, either from
 | `NOT_FOUND` | The stamp does not exist on this gateway's Bee node. | Check the ID, or buy a stamp here. |
 | `NOT_LOCAL` | The stamp exists, but this node does not own it and cannot sign with it. | Use a stamp bought through this gateway. |
 | `EXPIRED` | The stamp has expired. | Buy a new stamp. |
-| `NOT_USABLE` | The stamp is not usable yet (a new batch takes 30-90 seconds to propagate). | Wait and retry, polling `GET /api/v1/stamps/{id}/check`. |
-| `FULL` | The stamp has no capacity left. | Buy a new stamp. |
+| `NOT_USABLE` | The stamp is not usable yet (a new batch takes 30-90 seconds to propagate). After a failed upload, reported only when Bee itself lists the batch as not usable. Never reported for a full batch (#819). | Wait and retry, polling `GET /api/v1/stamps/{id}/check`. |
+| `FULL` | The stamp has no capacity left. Takes precedence over `NOT_USABLE`. | Buy a new stamp. |
 | `NEARLY_FULL` | The stamp is nearly full; large uploads may fail. A warning on `/check`. | Buy a new stamp soon. |
 | `HIGH_UTILIZATION` | The stamp is over 80% used. A warning on `/check` only. | Plan a new stamp. |
 | `LOW_TTL` | The stamp expires within the hour. A warning on `/check` only. | Extend it, or buy a new one. |
