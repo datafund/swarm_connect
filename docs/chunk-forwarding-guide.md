@@ -119,7 +119,7 @@ curl -X POST "$GATEWAY/api/v1/chunks/" \
 curl -X POST "$GATEWAY/api/v1/chunks/?deferred=true" ...
 ```
 
-Default is **non-deferred** (direct upload). The gateway does not verify your stamp — an invalid stamp fails at the Bee node (`502` from the gateway).
+Default is **non-deferred** (direct upload): the gateway answers once the chunk has reached the network. With `deferred=true` the gateway answers as soon as the Bee node has stored the chunk, and the node syncs it to the network afterwards; a later sync failure is not reported back to you. For a deferred chunk the gateway creates a Bee tag, sends it with the chunk, and deletes it afterwards, because Bee defers a pre-stamped chunk only when a tag is sent. The gateway does not verify your stamp — an invalid stamp fails at the Bee node (`502` from the gateway).
 
 ### Error reference
 
