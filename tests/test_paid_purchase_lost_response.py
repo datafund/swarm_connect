@@ -995,6 +995,16 @@ def test_receipt_timeout_of_a_create_batch_for_another_purchase_gives_none(amoun
     assert _derive(_bee_504(_receipt_timeout_body()), {TX: data}) is None
 
 
+def test_receipt_timeout_unknown_transaction_is_asked_once():
+    """Bee's 404 (unknown transaction) is final: no retries."""
+    calls = []
+    with patch("app.services.swarm_api.get_client", return_value=_transactions_bee({}, calls)):
+        got = asyncio.run(swarm_api.batch_id_from_receipt_timeout(
+            _bee_504(_receipt_timeout_body()), 17, 1000, attempts=3, interval=0))
+    assert got is None
+    assert calls == [f"/transactions/{TX}"]
+
+
 def test_receipt_timeout_retries_a_failed_transaction_read():
     nonce = secrets.token_bytes(32)
     answers = [httpx2.Response(500), httpx2.Response(200, json={"data": _create_batch_calldata(1000, 17, nonce)})]
@@ -1158,6 +1168,11 @@ def test_derived_batch_registered_to_someone_else_is_not_taken(bee504, monkeypat
     assert first.status_code == 202
     assert stamp_ownership_manager.get_stamp_info(bee.batch_id)["owner"] == OTHER_PAYER
     assert retry.json()["code"] == "DELIVERY_FAILED_AFTER_PAYMENT"
+    # Not "not mined in time": the batch exists, so it is not one to assign by hand.
+    reason = _audit("payment_failed")[0]["data"]["reason"]
+    assert f"found ({bee.batch_id}) but already registered to someone else" in reason
+    assert TX in reason
+    assert "not found" not in reason and "not mined" not in reason
 
 
 @pytest.mark.parametrize("late", [False, True], ids=["request-half", "background-half"])

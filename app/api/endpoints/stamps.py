@@ -814,6 +814,14 @@ async def _finish_pending_purchase(request: Request, label: str, depth: int, amo
                 label, depth, amount, _is_registered, start_block,
                 wait_seconds=settings.STAMP_PURCHASE_BACKGROUND_LOOKUP_SECONDS, interval=10,
                 batch_id=receipt_timeout.batch_id if receipt_timeout else None)
+        if batch_id is None and receipt_timeout and _is_registered(receipt_timeout.batch_id):
+            # The lookup skips registered batches, so "not found" would be
+            # wrong here: the batch exists and someone else holds it. Not one
+            # to assign by hand (#815).
+            keep_uncertain("batch found but registered to someone else")
+            refund_needed(f"found ({receipt_timeout.batch_id}) but already registered to someone else; "
+                          f"Bee transaction {receipt_timeout.tx_hash}")
+            return
         if batch_id is None:
             keep_uncertain("batch not found after the payment settled")
             if receipt_timeout:
