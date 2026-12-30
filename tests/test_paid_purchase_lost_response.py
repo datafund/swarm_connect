@@ -870,3 +870,359 @@ def test_request_cancelled_during_settlement_counts_the_hold_once(env):
     assert _gateway_spent() > 0
     assert _uncertain() - before == pytest.approx(_gateway_spent())
     assert _spend_recorded() == spent_before
+
+
+# --- Bee 2.8.4+ answers 504 with its createBatch transaction (#815) ---------
+#
+# From v2.8.4 Bee waits at most 120 s for the receipt, then answers
+# 504 {"code": 504, "message": ..., "txHash": ...}. A batch mined after that is
+# stored with the label "recovered". The batch ID is derived from the
+# transaction's calldata: keccak256(abi.encode(sender, nonce)).
+
+_REAL_FIND = swarm_api.find_purchased_batch
+BEE_WALLET = "0x" + "5a" * 20
+TX = "0x" + "7b" * 32
+
+
+def _create_batch_calldata(amount, depth, nonce, owner=BEE_WALLET, selector_of=None):
+    from eth_abi import encode as abi_encode
+    from eth_utils import keccak, to_checksum_address
+    signature = selector_of or b"createBatch(address,uint256,uint8,uint8,bytes32,bool)"
+    args = abi_encode(["address", "uint256", "uint8", "uint8", "bytes32", "bool"],
+                      [to_checksum_address(owner), int(amount), depth, 16, nonce, False])
+    return "0x" + (keccak(signature)[:4] + args).hex()
+
+
+def _derived_id(nonce, owner=BEE_WALLET):
+    from app.services.gnosis_chain import compute_batch_id
+    return compute_batch_id(owner, nonce)[2:]
+
+
+def _bee_504(body=None, text=None, status_code=504):
+    req = httpx2.Request("POST", "http://bee/stamps/1/17")
+    if body is not None:
+        resp = httpx2.Response(status_code, json=body, request=req)
+    else:
+        resp = httpx2.Response(status_code, text=text or "", request=req)
+    return httpx2.HTTPStatusError("x", request=req, response=resp)
+
+
+def _receipt_timeout_body(tx=TX):
+    return {"code": 504, "message": "transaction was not mined before the wait timed out; "
+                                    "it may still be pending", "txHash": tx}
+
+
+def _transactions_bee(transactions, calls=None):
+    """A Bee that serves GET /transactions/{hash} from `transactions` (hash -> response)."""
+    def handler(request):
+        if calls is not None:
+            calls.append(request.url.path)
+        tx = request.url.path.rsplit("/", 1)[-1]
+        answer = transactions.get(tx)
+        if answer is None:
+            return httpx2.Response(404, json={"code": 404, "message": "unknown transaction"})
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, httpx2.Response):
+            return answer
+        return httpx2.Response(200, json={"transactionHash": tx, "data": answer,
+                                          "description": "Postage batch creation"})
+    return _bee(handler)
+
+
+def _derive(err, transactions, depth=17, amount=1000):
+    with patch("app.services.swarm_api.get_client", return_value=_transactions_bee(transactions)):
+        return asyncio.run(swarm_api.batch_id_from_receipt_timeout(err, depth, amount, interval=0))
+
+
+def test_receipt_timeout_gives_the_batch_id_of_bees_create_batch():
+    nonce = secrets.token_bytes(32)
+    got = _derive(_bee_504(_receipt_timeout_body()), {TX: _create_batch_calldata(1000, 17, nonce)})
+    assert got.tx_hash == TX
+    assert got.batch_id == _derived_id(nonce)
+    # Bee's /stamps format: lower-case hex, no 0x.
+    assert len(got.batch_id) == 64 and got.batch_id == got.batch_id.lower()
+
+
+@pytest.mark.parametrize("err", [
+    _bee_504(text=""),                                            # no body (a proxy's 504)
+    _bee_504(text="<html>504 Gateway Time-out</html>"),           # not JSON
+    _bee_504(["not", "a", "dict"]),
+    _bee_504({"code": 504, "message": "approval was not mined before the wait timed out"}),  # no txHash
+    _bee_504({"code": 504, "message": "m", "txHash": "0x1234"}),  # malformed
+    _bee_504({"code": 504, "message": "m", "txHash": "7b" * 32}),  # no 0x
+    _bee_504({"code": 504, "message": "m", "txHash": 12345}),
+    _bee_504(_receipt_timeout_body(), status_code=502),           # not a 504
+    httpx2.ReadTimeout("slow"),
+    RuntimeError("anything else"),
+], ids=["empty", "html", "list", "no-txhash", "short", "no-0x", "int", "502", "timeout", "other"])
+def test_receipt_timeout_without_a_usable_tx_hash_gives_none(err):
+    nonce = secrets.token_bytes(32)
+    calls = []
+    with patch("app.services.swarm_api.get_client",
+               return_value=_transactions_bee({TX: _create_batch_calldata(1000, 17, nonce)}, calls)):
+        got = asyncio.run(swarm_api.batch_id_from_receipt_timeout(err, 17, 1000, interval=0))
+    assert got is None
+    assert calls == []      # not even asked: nothing to look up
+
+
+@pytest.mark.parametrize("answer", [
+    None,                                                         # Bee: unknown transaction (404)
+    httpx2.Response(500, json={"message": "cannot get transaction"}),
+    httpx2.ConnectError("down"),
+    httpx2.Response(200, text="not json"),
+    httpx2.Response(200, json={"transactionHash": TX}),           # no data
+    "0x",                                                         # empty calldata
+    "0xzz",                                                       # not hex
+    "0x" + "00" * 40,                                             # truncated
+], ids=["404", "500", "connect", "not-json", "no-data", "empty", "not-hex", "truncated"])
+def test_receipt_timeout_with_an_unreadable_transaction_gives_none(answer):
+    transactions = {} if answer is None else {TX: answer}
+    assert _derive(_bee_504(_receipt_timeout_body()), transactions) is None
+
+
+def test_receipt_timeout_of_another_transaction_gives_none():
+    """Bee sends expireLimited before createBatch; its timeout also carries a hash."""
+    nonce = secrets.token_bytes(32)
+    data = _create_batch_calldata(1000, 17, nonce, selector_of=b"expireLimited(uint256)")
+    assert _derive(_bee_504(_receipt_timeout_body()), {TX: data}) is None
+
+
+@pytest.mark.parametrize("amount,depth", [(999, 17), (1000, 18)])
+def test_receipt_timeout_of_a_create_batch_for_another_purchase_gives_none(amount, depth):
+    nonce = secrets.token_bytes(32)
+    data = _create_batch_calldata(amount, depth, nonce)
+    assert _derive(_bee_504(_receipt_timeout_body()), {TX: data}) is None
+
+
+def test_receipt_timeout_retries_a_failed_transaction_read():
+    nonce = secrets.token_bytes(32)
+    answers = [httpx2.Response(500), httpx2.Response(200, json={"data": _create_batch_calldata(1000, 17, nonce)})]
+    client = _bee(lambda request: answers.pop(0))
+    with patch("app.services.swarm_api.get_client", return_value=client):
+        got = asyncio.run(swarm_api.batch_id_from_receipt_timeout(
+            _bee_504(_receipt_timeout_body()), 17, 1000, interval=0))
+    assert got.batch_id == _derived_id(nonce)
+
+
+@pytest.mark.parametrize("stamps,known,expected", [
+    # Bee lists the late batch as "recovered": matched by its exact ID.
+    ([_stamp("ab" * 32, label="recovered", block=600)], set(), "ab" * 32),
+    ([_stamp("AB" * 32, label="recovered", block=600)], set(), "AB" * 32),
+    # Another purchase's recovered batch, same depth and amount: never matched.
+    ([_stamp("cd" * 32, label="recovered", block=600)], set(), None),
+    ([_stamp("cd" * 32, label="recovered", block=600),
+      _stamp("ab" * 32, label="recovered", block=601)], set(), "ab" * 32),
+    # The exact ID still needs the other conditions.
+    ([_stamp("ab" * 32, label="recovered", block=600)], {"ab" * 32}, None),
+    ([_stamp("ab" * 32, label="recovered", block=499)], set(), None),
+    ([_stamp("ab" * 32, label="recovered", depth=18, block=600)], set(), None),
+    ([_stamp("ab" * 32, label="recovered", amount="999", block=600)], set(), None),
+    # The label still matches as before.
+    ([_stamp("ef" * 32, block=600)], set(), "ef" * 32),
+])
+def test_find_purchased_batch_by_the_derived_id(stamps, known, expected):
+    with patch("app.services.swarm_api.get_local_stamps", new=AsyncMock(return_value=stamps)):
+        got = asyncio.run(swarm_api.find_purchased_batch("lbl", 17, 1000, known.__contains__, 500, 0,
+                                                         batch_id="ab" * 32))
+    assert got == expected
+
+
+# --- the gateway, end to end, with Bee answering 504 ------------------------
+
+OTHER_PAYER = "0x" + "d4" * 20
+
+
+class _Bee504:
+    """Bee answers POST /stamps with 504 + txHash; its createBatch is mined
+    later and listed as "recovered" once `mined` is set."""
+
+    def __init__(self, delay=0.0, body="receipt-timeout", data_of=None):
+        self.nonce = secrets.token_bytes(32)
+        self.delay = delay
+        self.body = body
+        self.data_of = data_of
+        self.sent = {}
+        self.mined = True
+        self.extra_stamps = []
+
+    @property
+    def batch_id(self):
+        return _derived_id(self.nonce)
+
+    async def buy(self, **kw):
+        self.sent = kw
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.body == "receipt-timeout":
+            raise _bee_504(_receipt_timeout_body())
+        if self.body is None:
+            raise _bee_504(text="")
+        raise _bee_504(self.body)
+
+    def client(self):
+        def data():
+            if self.data_of:
+                return self.data_of(self)
+            return _create_batch_calldata(self.sent["amount"], self.sent["depth"], self.nonce)
+        return _bee(lambda request: httpx2.Response(200, json={"transactionHash": TX, "data": data()}))
+
+    async def stamps(self):
+        listed = list(self.extra_stamps)
+        if self.mined:
+            listed.append({"batchID": self.batch_id, "label": "recovered", "depth": self.sent["depth"],
+                           "amount": str(self.sent["amount"]), "blockNumber": 180005})
+        return listed
+
+
+@pytest.fixture
+def bee504(env, monkeypatch):
+    app, fac, buy, find = env
+    bee = _Bee504()
+    monkeypatch.setattr(settings, "STAMP_PURCHASE_LOOKUP_SECONDS", 0)
+    monkeypatch.setattr(settings, "STAMP_PURCHASE_BACKGROUND_LOOKUP_SECONDS", 0)
+    buy.side_effect = bee.buy
+    find.side_effect = _REAL_FIND
+    with patch("app.services.swarm_api.get_client", side_effect=lambda: bee.client()), \
+         patch("app.services.swarm_api.get_local_stamps", side_effect=bee.stamps):
+        yield app, fac, bee, find
+
+
+def test_request_half_registers_the_recovered_batch_of_bees_transaction(bee504):
+    app, fac, bee, find = bee504
+    r = TestClient(app).post("/api/v1/stamps/", json=BODY, headers={"X-PAYMENT": pay()})
+    assert r.status_code == 201 and r.json()["batchID"] == bee.batch_id
+    assert stamp_ownership_manager.get_stamp_info(bee.batch_id)["owner"] == PAYER
+    assert find.await_args.kwargs["batch_id"] == bee.batch_id
+    assert fac.settle.await_count == 1
+
+
+def test_background_half_delivers_the_recovered_batch_late(bee504, monkeypatch):
+    """Usual case: our deadline passes first (202), then Bee's 504 reaches the background half."""
+    app, fac, bee, find = bee504
+    monkeypatch.setattr(settings, "SWARM_STAMP_PURCHASE_TIMEOUT_SECONDS", 0.05)
+    bee.delay = 0.2
+    first, retry = _run_pending(app, None, key="k-504-late")
+    assert first.status_code == 202
+    assert stamp_ownership_manager.get_stamp_info(bee.batch_id)["owner"] == PAYER
+    assert retry.status_code == 201 and retry.json()["batchID"] == bee.batch_id
+    delivered = _audit("payment_delivered")[0]["data"]
+    assert delivered["late"] is True and delivered["resource"]["batchID"] == bee.batch_id
+    assert _spend_recorded() > 0
+
+
+def test_request_half_not_found_hands_the_batch_id_to_the_background(bee504):
+    """Not mined during the request's lookup, mined before the background one."""
+    app, fac, bee, find = bee504
+    polls = []
+
+    async def stamps():
+        polls.append(1)
+        bee.mined = len(polls) > 1
+        return await _Bee504.stamps(bee)
+
+    with patch("app.services.swarm_api.get_local_stamps", side_effect=stamps):
+        first, retry = _run_pending(app, None, key="k-504-handover")
+    assert first.status_code == 202
+    pending = _audit("purchase_pending")[0]["data"]
+    assert pending["bee_transaction"] == TX and pending["expected_batch_id"] == bee.batch_id
+    assert stamp_ownership_manager.get_stamp_info(bee.batch_id)["owner"] == PAYER
+    assert retry.status_code == 201 and retry.json()["batchID"] == bee.batch_id
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["request-half", "background-half"])
+def test_not_mined_records_the_transaction_and_expected_batch(bee504, monkeypatch, late):
+    app, fac, bee, find = bee504
+    if late:
+        monkeypatch.setattr(settings, "SWARM_STAMP_PURCHASE_TIMEOUT_SECONDS", 0.05)
+        bee.delay = 0.2
+    bee.mined = False
+    first, retry = _run_pending(app, None, key=f"k-504-never-{late}")
+    assert first.status_code == 202
+    reason = _audit("payment_failed")[0]["data"]["reason"]
+    assert "after settlement: not found" in reason
+    assert TX in reason and bee.batch_id in reason
+    assert retry.json()["code"] == "DELIVERY_FAILED_AFTER_PAYMENT"
+    assert _uncertain() > 0
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["request-half", "background-half"])
+def test_derived_batch_registered_to_someone_else_is_not_taken(bee504, monkeypatch, late):
+    app, fac, bee, find = bee504
+    if late:
+        monkeypatch.setattr(settings, "SWARM_STAMP_PURCHASE_TIMEOUT_SECONDS", 0.05)
+        bee.delay = 0.2
+    # Registered by the time the lookup runs, so the lookup itself skips it.
+    stamp_ownership_manager._registry[bee.batch_id] = {"owner": OTHER_PAYER, "mode": "paid"}
+    first, retry = _run_pending(app, None, key=f"k-504-taken-{late}")
+    assert first.status_code == 202
+    assert stamp_ownership_manager.get_stamp_info(bee.batch_id)["owner"] == OTHER_PAYER
+    assert retry.json()["code"] == "DELIVERY_FAILED_AFTER_PAYMENT"
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["request-half", "background-half"])
+def test_a_concurrent_purchases_recovered_batch_is_never_attributed(bee504, monkeypatch, late):
+    """Same depth and amount, also 'recovered', also after the start block: not this purchase's."""
+    app, fac, bee, find = bee504
+    if late:
+        monkeypatch.setattr(settings, "SWARM_STAMP_PURCHASE_TIMEOUT_SECONDS", 0.05)
+        bee.delay = 0.2
+    bee.mined = False
+    other = _derived_id(secrets.token_bytes(32))
+
+    async def stamps():
+        return [{"batchID": other, "label": "recovered", "depth": bee.sent["depth"],
+                 "amount": str(bee.sent["amount"]), "blockNumber": 180005}]
+
+    with patch("app.services.swarm_api.get_local_stamps", side_effect=stamps):
+        first, retry = _run_pending(app, None, key=f"k-504-other-{late}")
+    assert first.status_code == 202
+    assert stamp_ownership_manager.get_stamp_info(other) is None
+    assert retry.json()["code"] == "DELIVERY_FAILED_AFTER_PAYMENT"
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["request-half", "background-half"])
+@pytest.mark.parametrize("body", [None, {"code": 504, "message": "m"}, {"code": 504, "message": "m", "txHash": "0x12"}],
+                         ids=["no-body", "no-txhash", "malformed"])
+def test_unusable_504_body_keeps_the_label_lookup(bee504, monkeypatch, late, body):
+    """No usable txHash (a proxy's 504, or Bee 2.8.1 behind one): only the label is looked for,
+    so the recovered batch is not attributed, exactly as before."""
+    app, fac, bee, find = bee504
+    if late:
+        monkeypatch.setattr(settings, "SWARM_STAMP_PURCHASE_TIMEOUT_SECONDS", 0.05)
+        bee.delay = 0.2
+    bee.body = body
+    first, retry = _run_pending(app, None, key=f"k-504-body-{late}-{body}")
+    assert first.status_code == 202
+    assert all(c.kwargs.get("batch_id") is None for c in find.await_args_list)
+    assert stamp_ownership_manager.get_stamp_info(bee.batch_id) is None
+    reason = _audit("payment_failed")[0]["data"]["reason"]
+    assert reason.startswith("stamp purchase after settlement: not found;") and TX not in reason
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["request-half", "background-half"])
+def test_504_for_a_transaction_that_is_not_this_create_batch_keeps_the_label_lookup(bee504, monkeypatch, late):
+    app, fac, bee, find = bee504
+    if late:
+        monkeypatch.setattr(settings, "SWARM_STAMP_PURCHASE_TIMEOUT_SECONDS", 0.05)
+        bee.delay = 0.2
+    bee.data_of = lambda b: _create_batch_calldata(b.sent["amount"] + 1, b.sent["depth"], b.nonce)
+    first, retry = _run_pending(app, None, key=f"k-504-mismatch-{late}")
+    assert first.status_code == 202
+    assert stamp_ownership_manager.get_stamp_info(bee.batch_id) is None
+    assert all(c.kwargs.get("batch_id") is None for c in find.await_args_list)
+
+
+def test_a_labelled_batch_is_still_found_after_a_504(bee504):
+    """Bee 2.8.1-style outcome: the label is set; the derived ID does not get in the way."""
+    app, fac, bee, find = bee504
+    bee.mined = False
+    labelled = "12" * 32
+
+    async def stamps():
+        return [{"batchID": labelled, "label": bee.sent["label"], "depth": bee.sent["depth"],
+                 "amount": str(bee.sent["amount"]), "blockNumber": 180005}]
+
+    with patch("app.services.swarm_api.get_local_stamps", side_effect=stamps):
+        r = TestClient(app).post("/api/v1/stamps/", json=BODY, headers={"X-PAYMENT": pay()})
+    assert r.status_code == 201 and r.json()["batchID"] == labelled

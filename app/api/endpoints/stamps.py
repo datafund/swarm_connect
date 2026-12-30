@@ -627,10 +627,28 @@ def _outcome_unknown(e: httpx2.HTTPError) -> bool:
     return isinstance(e, httpx2.HTTPStatusError) and e.response.status_code in (502, 504)
 
 
+async def _receipt_timeout_of(e: BaseException, depth: int,
+                              amount: int) -> Optional[swarm_api.ReceiptTimeout]:
+    """The createBatch transaction and batch ID from Bee's 504, or None (#815).
+
+    Never raises: without it, the purchase is looked up by its label as before.
+    """
+    try:
+        found = await swarm_api.batch_id_from_receipt_timeout(e, depth, amount)
+    except Exception as derive_error:
+        logger.error(f"Could not read Bee's 504 for a paid purchase: {exc_text(derive_error)}")
+        return None
+    if found:
+        logger.warning(f"Bee did not see transaction {found.tx_hash} mined in time; "
+                       f"looking for batch {found.batch_id[:16]} as well as the label")
+    return found
+
+
 def _purchase_pending(request: Request, label: str, depth: int, amount: int,
                       start_block: Optional[int], purchase: Optional[asyncio.Task] = None,
                       taken: Optional[str] = None,
-                      reservation: Optional[SpendReservation] = None) -> JSONResponse:
+                      reservation: Optional[SpendReservation] = None,
+                      receipt_timeout: Optional[swarm_api.ReceiptTimeout] = None) -> JSONResponse:
     """202 for a paid purchase Bee did not confirm in time (#400).
 
     The payment has settled and the batch may exist. `purchase` is Bee's
@@ -644,6 +662,10 @@ def _purchase_pending(request: Request, label: str, depth: int, amount: int,
     `reservation` is the purchase's spend hold. The background half records it
     as spent when the batch is delivered, and gives it back when Bee refuses
     the purchase outright (#468).
+
+    `receipt_timeout`: Bee answered 504 with its createBatch transaction, from
+    which the exact batch ID is known (#815). The background half also accepts
+    that batch when Bee lists it as "recovered".
     """
     from app.x402.audit import AuditEventType, log_audit_event, log_payment_failed
     from app.x402.settlement import request_nonce
@@ -660,13 +682,16 @@ def _purchase_pending(request: Request, label: str, depth: int, amount: int,
                         wallet_address=payer,
                         data={"transaction_hash": tx, "label": label, "depth": depth, "amount": str(amount),
                               "start_block": start_block, "network": to_v1(settings.X402_NETWORK),
-                              "nonce": request_nonce(request)})
+                              "nonce": request_nonce(request),
+                              **({"bee_transaction": receipt_timeout.tx_hash,
+                                  "expected_batch_id": receipt_timeout.batch_id} if receipt_timeout else {})})
     except Exception as e:
         logger.error(f"Could not record a pending purchase (label {label}, tx {tx}): {e}", exc_info=True)
     try:
         task = asyncio.get_running_loop().create_task(_finish_pending_purchase(
             request, label, depth, amount, start_block, payer, tx,
-            getattr(request.state, "x402_idempotency_id", None), purchase, taken, reservation))
+            getattr(request.state, "x402_idempotency_id", None), purchase, taken, reservation,
+            receipt_timeout))
         _PENDING_TASKS.add(task)
         task.add_done_callback(_PENDING_TASKS.discard)
         if reservation is not None:
@@ -701,7 +726,8 @@ async def _finish_pending_purchase(request: Request, label: str, depth: int, amo
                                    start_block: Optional[int], payer: Optional[str],
                                    tx: Optional[str], idem, purchase: Optional[asyncio.Task] = None,
                                    taken: Optional[str] = None,
-                                   reservation: Optional[SpendReservation] = None) -> None:
+                                   reservation: Optional[SpendReservation] = None,
+                                   receipt_timeout: Optional[swarm_api.ReceiptTimeout] = None) -> None:
     """Background half of _purchase_pending: find, register, record.
 
     Every way this ends leaves an audit record: delivered (late), or a
@@ -779,16 +805,24 @@ async def _finish_pending_purchase(request: Request, label: str, depth: int, amo
                         refund_needed(f"refused by Bee ({_bee_error_detail(e)[1] or type(e).__name__})")
                     return
                 logger.error(f"Bee gave no answer to a paid purchase ({type(e).__name__}); looking for the batch")
+                receipt_timeout = await _receipt_timeout_of(e, depth, amount) or receipt_timeout
         if batch_id is None:
             # Waiting first also lets the middleware store the 202 for the
             # Idempotency-Key before this replaces it.
             await asyncio.sleep(_PENDING_FIRST_WAIT_SECONDS)
             batch_id = await swarm_api.find_purchased_batch(
                 label, depth, amount, _is_registered, start_block,
-                wait_seconds=settings.STAMP_PURCHASE_BACKGROUND_LOOKUP_SECONDS, interval=10)
+                wait_seconds=settings.STAMP_PURCHASE_BACKGROUND_LOOKUP_SECONDS, interval=10,
+                batch_id=receipt_timeout.batch_id if receipt_timeout else None)
         if batch_id is None:
             keep_uncertain("batch not found after the payment settled")
-            refund_needed("not found")
+            if receipt_timeout:
+                # The batch may still appear if the transaction is mined later:
+                # its ID is known, so it can be assigned by hand (#815).
+                refund_needed(f"not found; Bee transaction {receipt_timeout.tx_hash} was not mined in time, "
+                              f"expected batch {receipt_timeout.batch_id}")
+            else:
+                refund_needed("not found")
             return
         if not _register_purchase(request, batch_id, payer=payer, only_if_unowned=True):
             keep_uncertain("batch found but registered to someone else")
@@ -1023,20 +1057,24 @@ async def purchase_stamp(
                 if getattr(request.state, "x402_settlement", None) is None or not _outcome_unknown(e):
                     raise
                 logger.error(f"Bee gave no answer to a paid purchase ({type(e).__name__}); looking for the batch")
+                # Bee 2.8.4+ answers 504 with its transaction: the batch ID is
+                # then known, even if Bee lists the batch as "recovered" (#815).
+                receipt_timeout = await _receipt_timeout_of(e, effective_depth, amount)
                 try:
                     batch_id = await swarm_api.find_purchased_batch(
                         label, effective_depth, amount, _is_registered, start_block,
                         wait_seconds=settings.STAMP_PURCHASE_LOOKUP_SECONDS,
+                        batch_id=receipt_timeout.batch_id if receipt_timeout else None,
                     )
                 except Exception as lookup_error:
                     logger.error(f"Lost purchase lookup failed: {lookup_error}")
                     batch_id = None
                 if batch_id is None:
                     return _purchase_pending(request, label, effective_depth, amount, start_block,
-                                             reservation=reservation)
+                                             reservation=reservation, receipt_timeout=receipt_timeout)
                 if not _register_purchase(request, batch_id, only_if_unowned=True):
                     return _purchase_pending(request, label, effective_depth, amount, start_block, taken=batch_id,
-                                             reservation=reservation)
+                                             reservation=reservation, receipt_timeout=receipt_timeout)
                 found_by_lookup = True
         except BaseException as exc:
             # A request cancelled while Bee works hands the purchase to the
