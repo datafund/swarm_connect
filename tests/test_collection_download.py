@@ -667,3 +667,71 @@ class TestDocumentNamesReachBeeUnchanged:
         except Exception:
             return
         assert received[0][0] != name
+
+
+# Bee 2.8.4+ answers 503 with this body when no peer could be reached to
+# retrieve the content (Bee v2.8.5 pkg/api/bzz.go:722 and :812); 2.8.1 sent 404.
+# Once any peer answers that it cannot deliver the chunk, Bee answers 404 instead
+# (pkg/retrieval/retrieval.go:219-225), so this 503 does not mean "not found" (#817).
+NO_PEER_BODY = {"code": 503,
+                "message": "content could not be retrieved because no usable peer was available"}
+SYNCING_BODY = {"code": 503,
+                "message": "Node is syncing. This endpoint is unavailable. Try again later."}
+
+
+class Bee503(StubBee):
+    def __init__(self, body):
+        super().__init__(FILES, index="index.html")
+        self.body = body
+
+    def handler(self, request):
+        self.requests.append(request)
+        return httpx2.Response(503, json=self.body)
+
+
+UNAVAILABLE_URLS = [
+    (f"/api/v1/data/{REF}", None),
+    (f"/api/v1/data/{REF}/", None),
+    (f"/api/v1/data/{REF}/json", None),
+    (f"/api/v1/data/{REF}/assets/a.txt", "assets/a.txt"),
+]
+
+
+class TestContentUnavailable:
+    @pytest.mark.parametrize("url,path", UNAVAILABLE_URLS)
+    def test_no_usable_peer_is_503_content_unavailable(self, url, path):
+        r = _get(Bee503(NO_PEER_BODY), url)
+        assert r.status_code == 503
+        body = r.json()
+        assert body["code"] == "CONTENT_UNAVAILABLE"
+        assert body["detail"]["reference"] == REF
+        assert body["detail"].get("path") == path
+        assert r.headers["retry-after"] == "60"
+        # Bee's own text is not passed on.
+        assert "usable peer" not in r.text
+
+    @pytest.mark.parametrize("url", [f"/api/v1/data/{REF}", f"/api/v1/data/{REF}/assets/a.txt"])
+    def test_other_bee_503_stays_502(self, url):
+        r = _get(Bee503(SYNCING_BODY), url)
+        assert r.status_code == 502
+
+    @pytest.mark.parametrize("url,path", UNAVAILABLE_URLS)
+    def test_counted_as_download_error_not_as_bee_error(self, url, path):
+        from app.services.metrics import bee_api_errors_total
+        errors = downloads_total.labels(status="error")
+        bee_errors = bee_api_errors_total.labels(endpoint="download")
+        before, bee_before = errors._value.get(), bee_errors._value.get()
+        _get(Bee503(NO_PEER_BODY), url)
+        assert errors._value.get() == before + 1
+        assert bee_errors._value.get() == bee_before
+
+    def test_free_with_x402_enabled(self, monkeypatch):
+        monkeypatch.setattr(settings, "X402_ENABLED", True)
+        r = _get(Bee503(NO_PEER_BODY), f"/api/v1/data/{REF}/assets/a.txt")
+        assert r.status_code == 503
+        assert r.json()["code"] == "CONTENT_UNAVAILABLE"
+
+    def test_missing_path_is_still_404(self):
+        r = _get(StubBee(FILES), f"/api/v1/data/{REF}/missing.txt")
+        assert r.status_code == 404
+        assert r.json()["code"] == "COLLECTION_PATH_NOT_FOUND"
