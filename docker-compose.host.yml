@@ -65,6 +65,17 @@ services:
   # Only the p2p ports are exposed, on distinct host ports so the two nodes can
   # coexist. BEE_NAT_ADDR must advertise the matching public host:port or peers
   # cannot dial back — and since Bee 2.7.0 an invalid value fails startup.
+  #
+  # Versions: `bee` runs BEE_VERSION and `bee-dev` runs BEE_DEV_VERSION, so the
+  # two can be upgraded one at a time (#811). Every deploy, from either branch,
+  # runs `docker compose -f docker-compose.host.yml up -d`, which recreates a
+  # Bee node whose version changed, rendered from THAT branch's copy of this
+  # file. So BEE_DEV_VERSION works only once this file is on both dev and main:
+  # until then a main deploy puts bee-dev back on BEE_VERSION. A version
+  # changed in the host env file takes effect on the next deploy of EITHER
+  # branch. While BEE_DEV_VERSION is unset, bee-dev follows BEE_VERSION, so
+  # raising BEE_VERSION then moves BOTH nodes: set BEE_DEV_VERSION first
+  # (docs/mainnet-runbook.md, "Upgrade the Bee nodes one at a time").
   # ------------------------------------------------------------------------- #
   bee:
     image: ethersphere/bee:${BEE_VERSION:-2.8.1}
@@ -94,7 +105,10 @@ services:
     restart: unless-stopped
 
   bee-dev:
-    image: ethersphere/bee:${BEE_VERSION:-2.8.1}
+    # Its own version, so staging can be upgraded (and tested) before
+    # production (#811). Falls back to BEE_VERSION, so a host that does not
+    # set it runs both nodes on one version, as before.
+    image: ethersphere/bee:${BEE_DEV_VERSION:-${BEE_VERSION:-2.8.1}}
     profiles: ["bee"]
     environment:
       - BEE_MAINNET=true
