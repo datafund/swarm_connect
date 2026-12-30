@@ -143,8 +143,11 @@ def _too_large(reference: str, e: Exception) -> HTTPException:
     )
 
 
-# Bee skips a peer that failed to deliver a chunk for 1 minute (Bee v2.8.5
-# pkg/retrieval/retrieval.go:132), so a retry sooner meets the same peers.
+# When Bee asked peers and they failed, it skips them for that chunk for 1
+# minute (Bee v2.8.5 pkg/retrieval/retrieval.go:132, :292): a retry within the
+# minute finds no peer to ask (unless new peers connected) and gets the 503
+# again. When no peer was asked at all (none available), there is no such
+# skip and 60 s is only a guess.
 CONTENT_UNAVAILABLE_RETRY_AFTER_SECONDS = 60
 
 

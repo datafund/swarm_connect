@@ -669,10 +669,11 @@ class TestDocumentNamesReachBeeUnchanged:
         assert received[0][0] != name
 
 
-# Bee 2.8.4+ answers 503 with this body when no peer could be reached to
-# retrieve the content (Bee v2.8.5 pkg/api/bzz.go:722 and :812); 2.8.1 sent 404.
-# Once any peer answers that it cannot deliver the chunk, Bee answers 404 instead
-# (pkg/retrieval/retrieval.go:219-225), so this 503 does not mean "not found" (#817).
+# Bee 2.8.4+ answers 503 with this body when no peer could deliver the content
+# and none answered that it cannot (Bee v2.8.5 pkg/api/bzz.go:722 and :812);
+# 2.8.1 sent 404. When retrieval fails and any peer answered that it cannot
+# deliver the chunk, Bee answers 404 instead (pkg/retrieval/retrieval.go:219-225),
+# so this 503 does not mean "not found" (#817).
 NO_PEER_BODY = {"code": 503,
                 "message": "content could not be retrieved because no usable peer was available"}
 SYNCING_BODY = {"code": 503,

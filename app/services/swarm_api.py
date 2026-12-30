@@ -905,13 +905,19 @@ class CollectionPathNotFound(FileNotFoundError):
 
 
 class ContentUnavailableError(Exception):
-    """Bee found no peer it could reach to retrieve the content (#817).
+    """No peer delivered the content to Bee, and none answered that it cannot (#817).
 
     Bee 2.8.4+ answers 503 "content could not be retrieved because no usable
     peer was available" (Bee v2.8.5 pkg/api/bzz.go:722 and :812); 2.8.1 sent
-    404. It does not mean "not found": once any peer answers that it cannot
-    deliver the chunk, Bee answers 404 (pkg/retrieval/retrieval.go:219-225).
-    Bee skips a peer that failed for that chunk for 1 minute (retrieval.go:132).
+    404. Bee v2.8.5 sends it when retrieval runs out of peers and no peer
+    answered that it cannot deliver the chunk: no peer was available, or the
+    peers asked failed in another way (a timeout, an invalid chunk at
+    pkg/retrieval/retrieval.go:376, accounting at :381). It does not mean "not
+    found": when retrieval fails and any peer answered that it cannot deliver
+    the chunk, Bee answers 404 instead (retrieval.go:219-225), and as the API
+    origin it also answers 404 after 32 failed peers (retrieval.go:134, :184,
+    :300). A peer that failed is skipped for that chunk for 1 minute
+    (retrieval.go:132, :292).
     Not an httpx2.HTTPError, and not counted in gateway_bee_api_errors_total,
     like the 404 Bee 2.8.1 sent for the same case.
     """
