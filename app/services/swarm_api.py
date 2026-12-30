@@ -911,6 +911,10 @@ async def upload_chunk_to_swarm(
                   direct upload (chunk pushed to the network for immediate availability).
                   A deferred upload creates a Bee tag first and deletes it afterwards:
                   Bee defers a pre-stamped chunk only when Swarm-Tag is sent (#818).
+                  If the tag cannot be created the chunk is not sent: the Bee error
+                  (or BeeBusyError from the gate) or a BeeResponseError for a
+                  response without a uid is raised, which the endpoint answers
+                  with 502, 503 BEE_BUSY or 500, refunding the debit.
 
     Returns:
         The Swarm reference hash of the uploaded chunk.
@@ -928,9 +932,11 @@ async def upload_chunk_to_swarm(
         "Swarm-Deferred-Upload": str(deferred).lower(),
     }
 
-    # A deferred chunk needs its own tag: a tag shared between requests would
-    # let one failed upload's cleanup delete other requests' unsynced chunks.
-    # A failure to create it fails the upload; there is no direct fallback.
+    # A deferred chunk needs its own tag. When an upload fails, Bee's cleanup
+    # deletes the tag's chunks still waiting to be pushed that were stored
+    # since that session started; with a shared tag those include other
+    # requests' chunks. A failure to create the tag fails the upload, with no
+    # direct fallback.
     tag_uid = await _create_chunk_tag() if deferred else None
     if tag_uid is not None:
         headers["Swarm-Tag"] = str(tag_uid)
