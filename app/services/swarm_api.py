@@ -1083,6 +1083,35 @@ class CollectionPathNotFound(FileNotFoundError):
     """
 
 
+class ContentUnavailableError(Exception):
+    """No peer delivered the content to Bee, and none answered that it cannot (#817).
+
+    Bee 2.8.4+ answers 503 "content could not be retrieved because no usable
+    peer was available" (Bee v2.8.5 pkg/api/bzz.go:722 and :812); 2.8.1 sent
+    404. Bee v2.8.5 sends it when retrieval runs out of peers and no peer
+    answered that it cannot deliver the chunk: no peer was available, or the
+    peers asked failed in another way (a timeout, an invalid chunk at
+    pkg/retrieval/retrieval.go:376, accounting at :381). It does not mean "not
+    found": when retrieval fails and any peer answered that it cannot deliver
+    the chunk, Bee answers 404 instead (retrieval.go:219-225), and as the API
+    origin it also answers 404 after 32 failed peers (retrieval.go:134, :184,
+    :300). A peer that failed is skipped for that chunk for 1 minute
+    (retrieval.go:132, :292).
+    Not an httpx2.HTTPError, and not counted in gateway_bee_api_errors_total,
+    like the 404 Bee 2.8.1 sent for the same case.
+    """
+
+
+async def _read_small(response, limit: int = 4096) -> bytes:
+    """At most about `limit` bytes of an error body (Bee's are small JSON)."""
+    text = b""
+    async for chunk in response.aiter_bytes():
+        text += chunk
+        if len(text) > limit:
+            break
+    return text
+
+
 async def _fetch_bzz(api_url: str, reference: str) -> Tuple[bytes, "httpx2.Headers"]:
     """GET a bzz URL with the download size limit and deadline.
 
@@ -1101,15 +1130,16 @@ async def _fetch_bzz(api_url: str, reference: str) -> Tuple[bytes, "httpx2.Heade
         async with client.stream("GET", api_url, timeout=60,
                                  headers={"Accept-Encoding": "identity"}) as response:
             if response.status_code == 404:
-                # Bee's 404 body is small JSON; read at most a little of it.
-                text = b""
-                async for chunk in response.aiter_bytes():
-                    text += chunk
-                    if len(text) > 4096:
-                        break
+                text = await _read_small(response)
                 if b"path address not found" in text:
                     raise CollectionPathNotFound(f"No file at that path in collection {reference}")
                 raise FileNotFoundError(f"Data not found on Swarm at reference {reference}")
+            if response.status_code == 503:
+                # Only Bee's "no usable peer" 503; any other 503 (for example
+                # "Node is syncing") stays an HTTP error (502).
+                if b"no usable peer" in await _read_small(response):
+                    raise ContentUnavailableError(
+                        f"No usable peer to retrieve {reference} from Swarm")
             response.raise_for_status()
 
             declared = response.headers.get("content-length")
@@ -1148,6 +1178,7 @@ async def download_data_from_swarm(reference: str) -> bytes:
     Raises:
         httpx2.HTTPError: If the HTTP request to the Swarm API fails
         FileNotFoundError: If the data is not found (404)
+        ContentUnavailableError: Bee found no usable peer to retrieve it (503)
         DownloadTooLargeError: If the content exceeds the download limit
     """
     api_url = urljoin(str(settings.SWARM_BEE_API_URL), f"bzz/{reference.lower()}")
@@ -1177,6 +1208,7 @@ async def download_collection_file(reference: str, segments: List[str],
     Raises:
         CollectionPathNotFound: the collection has no file at that path
         FileNotFoundError: any other 404 (unknown reference, not a collection)
+        ContentUnavailableError: Bee found no usable peer to retrieve it (503)
         DownloadTooLargeError, httpx2.HTTPError, asyncio.TimeoutError
     """
     path = "/".join(quote(s, safe="") for s in segments)

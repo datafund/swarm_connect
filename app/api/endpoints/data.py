@@ -30,6 +30,7 @@ from app.services.swarm_api import (
     download_collection_file,
     CollectionPathNotFound,
     DownloadTooLargeError,
+    ContentUnavailableError,
     get_batch_expiry,
     upload_collection_to_swarm,
     inspect_tar,
@@ -146,6 +147,31 @@ def _too_large(reference: str, e: Exception) -> HTTPException:
             "max_size_mb": settings.MAX_DOWNLOAD_SIZE_MB,
         },
     )
+
+
+# When Bee asked peers and they failed, it skips them for that chunk for 1
+# minute (Bee v2.8.5 pkg/retrieval/retrieval.go:132, :292): a retry within the
+# minute finds no peer to ask (unless new peers connected) and gets the 503
+# again. When no peer was asked at all (none available), there is no such
+# skip and 60 s is only a guess.
+CONTENT_UNAVAILABLE_RETRY_AFTER_SECONDS = 60
+
+
+def _content_unavailable(reference: str, e: Exception, path: Optional[str] = None) -> HTTPException:
+    """503 CONTENT_UNAVAILABLE: Bee found no usable peer to retrieve the content (#817)."""
+    downloads_total.labels(status="error").inc()
+    logger.warning(f"Download of {reference} not retrievable now: {exc_text(e)}")
+    detail = {
+        "code": "CONTENT_UNAVAILABLE",
+        "message": ("The content could not be retrieved from the Swarm network right now: "
+                    "the gateway's Bee node found no peer that could deliver it. It may "
+                    "still exist; retry after the Retry-After delay."),
+        "reference": reference,
+    }
+    if path is not None:
+        detail["path"] = path
+    return HTTPException(status_code=503, detail=detail,
+                         headers={"Retry-After": str(CONTENT_UNAVAILABLE_RETRY_AFTER_SECONDS)})
 
 
 def _download_timeout(reference: str) -> HTTPException:
@@ -899,6 +925,8 @@ async def download_data(
         downloads_total.labels(status="error").inc()
         logger.warning(f"Data not found for reference {reference}: {exc_text(e)}")
         raise HTTPException(status_code=404, detail=_not_found_detail(reference))
+    except ContentUnavailableError as e:
+        raise _content_unavailable(reference, e)
     except DownloadTooLargeError as e:
         raise _too_large(reference, e)
     except asyncio.TimeoutError:
@@ -963,6 +991,8 @@ async def download_data_json(
         downloads_total.labels(status="error").inc()
         logger.warning(f"Data not found for reference {reference}: {exc_text(e)}")
         raise HTTPException(status_code=404, detail=_not_found_detail(reference))
+    except ContentUnavailableError as e:
+        raise _content_unavailable(reference, e)
     except DownloadTooLargeError as e:
         raise _too_large(reference, e)
     except asyncio.TimeoutError:
@@ -1022,6 +1052,10 @@ async def download_collection_path(
       document instead, with 200.
     - 404 `DATA_NOT_FOUND`: Bee has nothing for this reference and path. The
       reference may not exist, or may not be a collection.
+    - 503 `CONTENT_UNAVAILABLE` with `Retry-After`: the gateway's Bee node found
+      no peer that could deliver the content right now (Bee 2.8.4+). The content
+      may still exist; retry later. Also on `GET /api/v1/data/{reference}` and
+      `/json`.
     - 422: the reference is not 64 or 128 hex characters.
     """
     if path == "":
@@ -1054,6 +1088,8 @@ async def download_collection_path(
             "reference": reference,
             "path": path,
         })
+    except ContentUnavailableError as e:
+        raise _content_unavailable(reference, e, path)
     except DownloadTooLargeError as e:
         raise _too_large(reference, e)
     except asyncio.TimeoutError:
