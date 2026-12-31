@@ -863,6 +863,75 @@ def validate_redundancy_level(level: int) -> None:
         )
 
 
+# How long the gateway waits for Bee to answer an upload. On a direct upload
+# (deferred=false) Bee answers only after the network has taken the data.
+UPLOAD_TIMEOUT_SECONDS = 60
+COLLECTION_UPLOAD_TIMEOUT_SECONDS = 120
+CHUNK_UPLOAD_TIMEOUT_SECONDS = 60
+
+# Bee 2.8.4+ answers a direct upload with 500 {"message": "could not sync
+# chunk"} when no node at the chunk's full storage radius gave a receipt
+# (#816; Bee v2.8.5 pkg/api/api.go:143, sent from bzz.go, dirs.go, chunk.go
+# and bytes.go). Bee 2.8.1 has no such answer.
+BEE_COULD_NOT_SYNC_TEXT = "could not sync chunk"
+
+_DEFERRED_HINT = (
+    " Or upload with deferred=true: Bee then stores the data on its own node first "
+    "and sends it to the network in the background, without confirming that it arrives."
+)
+
+
+def is_bee_could_not_sync(exc: BaseException) -> bool:
+    """True when Bee refused an upload with 500 "could not sync chunk" (#816).
+
+    Reads the "message" field of Bee's JSON error body. Any other status, body
+    or message, or a body that is not JSON, is False.
+    """
+    if not isinstance(exc, httpx2.HTTPStatusError):
+        return False
+    response = getattr(exc, "response", None)
+    if response is None or response.status_code != 500:
+        return False
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    message = body.get("message") if isinstance(body, dict) else None
+    return isinstance(message, str) and BEE_COULD_NOT_SYNC_TEXT in message.strip().lower()
+
+
+def is_upload_read_timeout(exc: BaseException) -> bool:
+    """True when Bee took the upload but did not answer in time.
+
+    Only httpx2.ReadTimeout: a connect, write or pool timeout, or a refused
+    Bee call slot, says nothing about Bee storing the data.
+    """
+    return isinstance(exc, httpx2.ReadTimeout)
+
+
+def upload_sync_failed_detail(deferred: bool) -> Dict[str, str]:
+    """The error detail for a Bee "could not sync chunk" refusal (#816)."""
+    message = (
+        "The Bee node could not store the data at enough of the network nodes "
+        "responsible for it, and returned no reference (Bee: \"could not sync chunk\"). "
+        "Retry later."
+    )
+    if not deferred:
+        message += _DEFERRED_HINT
+    return {"code": "UPLOAD_SYNC_FAILED", "message": message}
+
+
+def upload_timeout_detail(timeout_seconds: int, deferred: bool) -> Dict[str, str]:
+    """The error detail for an upload Bee did not answer in time (#816)."""
+    message = (
+        f"The Bee node did not confirm the upload within {timeout_seconds} seconds. "
+        "The data may be partly stored, or not stored. Retry later."
+    )
+    if not deferred:
+        message += _DEFERRED_HINT
+    return {"code": "UPLOAD_TIMEOUT", "message": message}
+
+
 async def upload_data_to_swarm(
     data: bytes,
     stamp_id: str,
@@ -906,7 +975,7 @@ async def upload_data_to_swarm(
 
     try:
         client = get_client()
-        response = await client.post(api_url, content=data, headers=headers, timeout=60)
+        response = await client.post(api_url, content=data, headers=headers, timeout=UPLOAD_TIMEOUT_SECONDS)
         response.raise_for_status()
 
         response_json = response.json()
@@ -963,7 +1032,8 @@ async def upload_chunk_to_swarm(
 
     try:
         client = get_client()
-        response = await client.post(api_url, content=chunk_bytes, headers=headers, timeout=60)
+        response = await client.post(api_url, content=chunk_bytes, headers=headers,
+                                     timeout=CHUNK_UPLOAD_TIMEOUT_SECONDS)
         response.raise_for_status()
 
         response_json = response.json()
@@ -1892,7 +1962,8 @@ async def upload_collection_to_swarm(
     try:
         # Use longer timeout for collections (may contain many files)
         client = get_client()
-        response = await client.post(api_url, content=tar_data, headers=headers, timeout=120)
+        response = await client.post(api_url, content=tar_data, headers=headers,
+                                     timeout=COLLECTION_UPLOAD_TIMEOUT_SECONDS)
         response.raise_for_status()
 
         response_json = response.json()
