@@ -463,6 +463,19 @@ def get_unusable_reason(stamp: Dict[str, Any],
         return reason(UNUSABLE_UNREADABLE)
 
 
+def bee_reports_not_usable(stamp: Dict[str, Any]) -> bool:
+    """True when Bee itself lists the batch as not usable: it is still activating.
+
+    Bee sets `usable: false` only while fewer than 10 blocks have passed since
+    the batch's creation block (IssuerUsable, pkg/postage/service.go in Bee
+    v2.8.5). A full batch stays `usable: true` at Bee. get_all_stamps_processed
+    overrides `usable` to False for a full batch (and the other derived causes
+    above) and records why in `unusableReason`, so a False with no reason is
+    Bee's own verdict. The stamp pool holds a batch on the same test (#819).
+    """
+    return stamp.get("usable") is False and not stamp.get("unusableReason")
+
+
 def calculate_usable_status(stamp: Dict[str, Any], utilization_percent: Optional[float] = None) -> bool:
     """
     Calculates if a stamp is usable based on available data.
@@ -2042,8 +2055,11 @@ async def validate_stamp_for_upload(stamp_id: str, local_only: bool = False) -> 
     1. Stamp exists on the network
     2. Stamp is local (owned by connected node)
     3. Stamp is not expired (TTL > 0)
-    4. Stamp is marked as usable (handles propagation delay)
-    5. Stamp is not at 100% utilization (full)
+    4. Stamp is not at 100% utilization (full)
+    5. Stamp is marked as usable (handles propagation delay)
+
+    A full batch is reported as FULL, not NOT_USABLE, although the processed
+    listing marks it usable=False (#819).
 
     Args:
         stamp_id: The batch ID of the stamp to validate
@@ -2115,7 +2131,24 @@ async def validate_stamp_for_upload(stamp_id: str, local_only: bool = False) -> 
             stamp_data=found_stamp
         )
 
-    # Check 4: Stamp is usable (handles propagation delay case)
+    # Check 4: Stamp is not at 100% utilization
+    if utilization_percent is not None and utilization_percent >= UTILIZATION_THRESHOLD_FULL:
+        raise StampValidationError(
+            message=(
+                "Stamp is completely full (100% utilized). "
+                "No more data can be uploaded with this stamp."
+            ),
+            status="full",
+            code="FULL",
+            suggestion="Purchase a new stamp with POST /api/v1/stamps/ or use a different stamp.",
+            utilization_percent=utilization_percent,
+            stamp_data=found_stamp
+        )
+
+    # Check 5: Stamp is usable (handles propagation delay case). Reached only
+    # when the batch is not full, so a False here is Bee's own verdict or one
+    # of the other derived causes (expiring soon, invalid depth, unreadable),
+    # which keep blocking as before.
     if usable is False:
         raise StampValidationError(
             message=(
@@ -2128,20 +2161,6 @@ async def validate_stamp_for_upload(stamp_id: str, local_only: bool = False) -> 
                 "Wait 30-90 seconds after purchase and try again. "
                 "Check stamp status with GET /api/v1/stamps/{stamp_id}/check to monitor when it becomes usable."
             ),
-            utilization_percent=utilization_percent,
-            stamp_data=found_stamp
-        )
-
-    # Check 5: Stamp is not at 100% utilization
-    if utilization_percent is not None and utilization_percent >= UTILIZATION_THRESHOLD_FULL:
-        raise StampValidationError(
-            message=(
-                "Stamp is completely full (100% utilized). "
-                "No more data can be uploaded with this stamp."
-            ),
-            status="full",
-            code="FULL",
-            suggestion="Purchase a new stamp with POST /api/v1/stamps/ or use a different stamp.",
             utilization_percent=utilization_percent,
             stamp_data=found_stamp
         )
@@ -2267,8 +2286,24 @@ async def check_upload_failure_reason(stamp_id: str, error_message: str) -> Opti
                 "stamp_status": stamp_status
             }
 
-        # 3. Stamp is not usable (propagation delay)
-        if usable is False:
+        # 3. Stamp is full. Checked before NOT_USABLE: the processed listing
+        # marks a full batch usable=False although Bee says usable:true (#819).
+        if utilization_percent is not None and utilization_percent >= UTILIZATION_THRESHOLD_FULL:
+            return {
+                "code": "FULL",
+                "message": (
+                    f"Upload failed because stamp '{stamp_id[:16]}...' is completely full (100% utilized). "
+                    "No more data can be uploaded with this stamp."
+                ),
+                "suggestion": "Purchase a new stamp with POST /api/v1/stamps/ or use a different stamp.",
+                "stamp_status": stamp_status
+            }
+
+        # 4. Bee has not activated the batch yet. Only Bee's own usable:false
+        # counts: a full batch is usable at Bee and handled above, and the
+        # other derived causes (expiring soon, invalid depth, unreadable) have
+        # no code that would describe them better than the plain 502 (#819).
+        if bee_reports_not_usable(found_stamp):
             return {
                 "code": "NOT_USABLE",
                 "message": (
@@ -2279,18 +2314,6 @@ async def check_upload_failure_reason(stamp_id: str, error_message: str) -> Opti
                     "Wait 30-90 seconds and try again. "
                     "Check stamp status with GET /api/v1/stamps/{stamp_id}/check."
                 ),
-                "stamp_status": stamp_status
-            }
-
-        # 4. Stamp is full
-        if utilization_percent is not None and utilization_percent >= UTILIZATION_THRESHOLD_FULL:
-            return {
-                "code": "FULL",
-                "message": (
-                    f"Upload failed because stamp '{stamp_id[:16]}...' is completely full (100% utilized). "
-                    "No more data can be uploaded with this stamp."
-                ),
-                "suggestion": "Purchase a new stamp with POST /api/v1/stamps/ or use a different stamp.",
                 "stamp_status": stamp_status
             }
 
@@ -2439,8 +2462,11 @@ async def get_stamp_health_check(stamp_id: str) -> Dict[str, Any]:
             "suggestion": "Purchase a new stamp with POST /api/v1/stamps/ or extend an existing one."
         })
 
-    # Error: Not usable
-    if usable is False and batch_ttl > 0:  # Only if not already expired
+    # Error: Not usable. Not for a full batch: the processed listing marks it
+    # usable=False although Bee says usable:true, and FULL below reports it
+    # (#819). The other derived causes keep reporting NOT_USABLE as before.
+    full = utilization_percent is not None and utilization_percent >= UTILIZATION_THRESHOLD_FULL
+    if usable is False and batch_ttl > 0 and not full:  # Only if not already expired
         errors.append({
             "code": "NOT_USABLE",
             "message": (
@@ -2451,7 +2477,7 @@ async def get_stamp_health_check(stamp_id: str) -> Dict[str, Any]:
         })
 
     # Error: Full
-    if utilization_percent is not None and utilization_percent >= UTILIZATION_THRESHOLD_FULL:
+    if full:
         errors.append({
             "code": "FULL",
             "message": "Stamp is completely full (100% utilized).",
