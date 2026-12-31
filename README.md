@@ -815,6 +815,8 @@ Download data as JSON with metadata (for API clients).
 
 A `404` from this route or from `GET /api/v1/data/{reference}` is `"Data not found for reference <ref>. ..."`. The gateway cannot tell a reference that does not exist from a collection uploaded without an index document, so the message names the path route for the second case.
 
+A `503` with code `CONTENT_UNAVAILABLE` and `Retry-After` (from this route, `GET /api/v1/data/{reference}` or the path route below) means the gateway's Bee node found no peer that could deliver the content right now (Bee 2.8.4 and later). The content may still exist; retry after the delay.
+
 #### `GET /api/v1/data/{reference}/{path}`
 Download one file of a collection uploaded with `POST /api/v1/data/manifest`. Always free, like the other downloads, with the same size limit (`MAX_DOWNLOAD_SIZE_MB`, 413 `DOWNLOAD_TOO_LARGE`), timeout (504) and rate limit.
 - **Path**: the file's path in the archive (`./assets/a.txt` in the archive is `assets/a.txt`). Percent-encode a name with spaces, `#`, `?` or `%`.
@@ -822,7 +824,7 @@ Download one file of a collection uploaded with `POST /api/v1/data/manifest`. Al
 - **Refused** with 400 `PATH_INVALID`: `.` and `..` segments (also percent-encoded), empty segments, backslashes, control characters, a slash encoded twice (`%252F`), paths over `MANIFEST_MAX_PATH_BYTES`. A plain `%2F` is decoded by the server before routing and acts as a separator: `a%2Fb` is `a/b`.
 - **`json` at the root**: `/api/v1/data/{reference}/json` is the JSON-metadata route above, so a file named exactly `json` at a collection's root cannot be fetched here (fetch it from a Bee node). `sub/json` is not affected.
 - **Headers**: `Content-Type` as Bee reports it (`application/octet-stream` when Bee reports none), `Content-Disposition: attachment` with the file's name, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`, `X-Swarm-Reference`. HTML and SVG are always downloads, never pages of the gateway: to serve a collection as a website, use a Swarm `bzz` gateway.
-- **Errors**: 404 `COLLECTION_PATH_NOT_FOUND` (the collection has no such file; with an `error_document`, Bee returns that document with 200 instead), 404 `DATA_NOT_FOUND` (nothing for this reference, or not a collection), 422 for a malformed reference.
+- **Errors**: 404 `COLLECTION_PATH_NOT_FOUND` (the collection has no such file; with an `error_document`, Bee returns that document with 200 instead), 404 `DATA_NOT_FOUND` (nothing for this reference, or not a collection), 503 `CONTENT_UNAVAILABLE` with `Retry-After` (no peer could deliver the content right now), 422 for a malformed reference.
 
 ### Wallet Information Endpoints
 
