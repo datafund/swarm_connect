@@ -184,6 +184,23 @@ class TestCap:
             await t
 
     @pytest.mark.asyncio
+    async def test_upload_tag_calls_do_not_count_as_a_sent_change(self, shared):
+        """POST /tags and DELETE /tags/{uid} spend nothing (#818): a refusal
+        after them may still be answered with 503 BEE_BUSY."""
+        async def tag_calls():
+            client = hc.get_client()
+            (await client.post(url("tags"))).raise_for_status()
+            (await client.delete(url("tags/1"))).raise_for_status()
+
+        holder, task = await as_request(tag_calls)
+        await task
+        assert holder["state"].change_sent is False
+
+        holder, task = await as_request(lambda: hc.get_client().post(url("chunks"), content=b"x"))
+        await task
+        assert holder["state"].change_sent is True
+
+    @pytest.mark.asyncio
     async def test_other_hosts_are_not_gated(self, shared):
         other = await BeeStub().start()
         try:

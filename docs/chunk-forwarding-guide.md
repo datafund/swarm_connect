@@ -119,7 +119,9 @@ curl -X POST "$GATEWAY/api/v1/chunks/" \
 curl -X POST "$GATEWAY/api/v1/chunks/?deferred=true" ...
 ```
 
-Default is **non-deferred** (direct upload). The gateway does not verify your stamp — an invalid stamp fails at the Bee node (`502` from the gateway). On Bee 2.8.4 and later a direct upload can also fail with `502 UPLOAD_SYNC_FAILED` when Bee could not get enough network nodes to confirm storage, or with `502 UPLOAD_TIMEOUT` when Bee did not answer within 60 seconds. Retry later, or use `deferred=true`, which does not wait for that confirmation.
+Default is **non-deferred** (direct upload): the gateway answers once the chunk has reached the network. On Bee 2.8.4 and later a direct upload can also fail with `502 UPLOAD_SYNC_FAILED` when Bee could not get enough network nodes to confirm storage, or with `502 UPLOAD_TIMEOUT` when Bee did not answer within 60 seconds. Retry later, or use `deferred=true`, which does not wait for that confirmation.
+
+With `deferred=true` the gateway answers as soon as the Bee node has stored the chunk, and the node syncs it to the network afterwards; a later sync failure is not reported back to you. For a deferred chunk the gateway creates a Bee tag, sends it with the chunk, and deletes it afterwards, because Bee defers a pre-stamped chunk only when a tag is sent. If the tag cannot be created, the chunk is not sent, nothing is charged, and you get `502` (Bee error), `503 BEE_BUSY` (the gateway's Bee node is busy; retry after `Retry-After`) or `500` (Bee answered without a tag id). The gateway does not verify your stamp — an invalid stamp fails at the Bee node (`502` from the gateway).
 
 ### Error reference
 

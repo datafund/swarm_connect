@@ -15,8 +15,9 @@ For each HTTP request:
    which tells the client nothing was charged. Never when that may be untrue
    or hide what the client needs about a payment:
    - the request carries X-PAYMENT or PAYMENT-SIGNATURE;
-   - a state-changing Bee call (any method but GET and HEAD) of this request
-     got a slot and was sent, whatever its outcome;
+   - a state-changing Bee call (any method but GET and HEAD; an upload tag's
+     create or delete does not count) of this request got a slot and was
+     sent, whatever its outcome;
    - settlement of its payment was started (marked immediately before every
      facilitator settle call) or completed;
    - the response carries a payment header (X-Payment-Status,
@@ -114,7 +115,8 @@ class BeeGateMiddleware:
             # charged, and its own answer (an outcome-unknown 502 with its
             # X-Payment-Status header, a settled-not-delivered error, a 409)
             # is what the client needs to avoid paying twice.
-            # Nor once a state-changing Bee call (not GET or HEAD) was sent:
+            # Nor once a state-changing Bee call (not GET or HEAD, and not
+            # an upload tag's create or delete; see may_change_state) was sent:
             # it may have spent the gateway's BZZ even if it failed, and the
             # refusal was not what made the request fail.
             return (state.refused and not offers_payment and not state.change_sent

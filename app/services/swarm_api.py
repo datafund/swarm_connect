@@ -1008,6 +1008,65 @@ async def upload_data_to_swarm(
         raise ValueError(f"Could not parse data upload response: {e}") from e
 
 
+# Tag deletes started after a cancelled deferred chunk upload; kept so the
+# tasks are not garbage-collected before they finish (#818).
+_chunk_tag_delete_tasks: "set[asyncio.Task]" = set()
+
+
+async def _create_chunk_tag() -> int:
+    """Create a Bee tag (POST /tags) for one deferred chunk upload (#818).
+
+    Bee defers a pre-stamped chunk on POST /chunks only when the Swarm-Tag
+    header names an existing tag (pkg/api/chunk.go, v2.8.1 to v2.8.5).
+    """
+    api_url = urljoin(str(settings.SWARM_BEE_API_URL), "tags")
+    try:
+        response = await get_client().post(api_url, timeout=10)
+        response.raise_for_status()
+        uid = coerce_int(response.json().get("uid"))
+    except httpx2.HTTPError as e:
+        _record_bee_error("chunk_upload")
+        logger.error(f"Error creating a tag for a deferred chunk upload ({api_url}): {exc_text(e)}")
+        raise
+    except (ValueError, AttributeError) as e:
+        raise BeeResponseError(f"Could not parse tag creation response: {e}") from e
+    if uid <= 0:
+        raise BeeResponseError("Bee's tag creation response has no uid")
+    return uid
+
+
+async def _delete_chunk_tag(uid: int) -> None:
+    """Delete a deferred chunk's tag (DELETE /tags/{uid}); best effort (#818).
+
+    Bee keeps tags until they are deleted. Deleting it right after the upload
+    does not stop the chunk from syncing: the pusher and its receipt handling
+    do not need the tag. A failure leaves one small tag item in Bee.
+    """
+    api_url = urljoin(str(settings.SWARM_BEE_API_URL), f"tags/{uid}")
+    try:
+        response = await get_client().delete(api_url, timeout=10)
+        response.raise_for_status()
+    except Exception as e:
+        # Not counted as a Bee error: the upload itself is unaffected.
+        logger.warning(f"Could not delete tag {uid} of a deferred chunk upload; it stays in Bee: {exc_text(e)}")
+
+
+def _spawn_chunk_tag_delete(uid: int) -> None:
+    """Delete a cancelled upload's tag in a task outside the request."""
+    async def run() -> None:
+        from app.services import bee_gate
+        bee_gate.enter_background()
+        await _delete_chunk_tag(uid)
+
+    try:
+        task = asyncio.get_running_loop().create_task(run())
+    except RuntimeError as e:
+        logger.warning(f"Could not schedule the delete of tag {uid}; it stays in Bee: {exc_text(e)}")
+        return
+    _chunk_tag_delete_tasks.add(task)
+    task.add_done_callback(_chunk_tag_delete_tasks.discard)
+
+
 async def upload_chunk_to_swarm(
     chunk_bytes: bytes,
     marshaled_stamp: str,
@@ -1028,6 +1087,12 @@ async def upload_chunk_to_swarm(
                          (batchID[0:32] + index[32:40] + timestamp[40:48] + signature[48:113]).
         deferred: If True, deferred upload (local first, async sync). If False (default),
                   direct upload (chunk pushed to the network for immediate availability).
+                  A deferred upload creates a Bee tag first and deletes it afterwards:
+                  Bee defers a pre-stamped chunk only when Swarm-Tag is sent (#818).
+                  If the tag cannot be created the chunk is not sent: the Bee error
+                  (or BeeBusyError from the gate) or a BeeResponseError for a
+                  response without a uid is raised, which the endpoint answers
+                  with 502, 503 BEE_BUSY or 500, refunding the debit.
 
     Returns:
         The Swarm reference hash of the uploaded chunk.
@@ -1040,13 +1105,35 @@ async def upload_chunk_to_swarm(
     headers = {
         "Content-Type": "application/octet-stream",
         "Swarm-Postage-Stamp": marshaled_stamp,
+        # Bee ignores this header on POST /chunks; it defers only when
+        # Swarm-Tag names an existing tag (#818).
         "Swarm-Deferred-Upload": str(deferred).lower(),
     }
 
+    # A deferred chunk needs its own tag. When an upload fails, Bee's cleanup
+    # deletes the tag's chunks still waiting to be pushed that were stored
+    # since that session started; with a shared tag those include other
+    # requests' chunks. A failure to create the tag fails the upload, with no
+    # direct fallback.
+    tag_uid = await _create_chunk_tag() if deferred else None
+    if tag_uid is not None:
+        headers["Swarm-Tag"] = str(tag_uid)
+
     try:
         client = get_client()
-        response = await client.post(api_url, content=chunk_bytes, headers=headers,
-                                     timeout=CHUNK_UPLOAD_TIMEOUT_SECONDS)
+        try:
+            response = await client.post(api_url, content=chunk_bytes, headers=headers,
+                                         timeout=CHUNK_UPLOAD_TIMEOUT_SECONDS)
+        except BaseException as e:
+            if tag_uid is not None and not isinstance(e, Exception):
+                # Cancelled: an anyio cancel scope would cancel an inline
+                # delete too, so it runs as a task of its own.
+                _spawn_chunk_tag_delete(tag_uid)
+                tag_uid = None
+            raise
+        finally:
+            if tag_uid is not None:
+                await _delete_chunk_tag(tag_uid)
         response.raise_for_status()
 
         response_json = response.json()

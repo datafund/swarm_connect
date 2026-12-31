@@ -3,7 +3,7 @@
 A stub Bee node over real TCP, for the flood tests (#588).
 
 Answers the Bee endpoints the gateway reads for /health, the stamp list and
-downloads, plus a JSON-RPC eth_getBalance at /rpc (point BASE_RPC_URL there).
+downloads, upload tags (POST /tags, DELETE /tags/{uid}), plus a JSON-RPC eth_getBalance at /rpc (point BASE_RPC_URL there).
 Counts every request by path, and the most requests it ever had in flight at
 once. Optional per-request latency, and a gate (`release`) that holds requests
 until it is set.
@@ -65,6 +65,10 @@ def default_routes(method: str, path: str, body: bytes) -> Tuple[int, bytes, str
         return _json({"stamps": []})
     if p.startswith("/bzz/") and method == "GET":
         return 200, b"x" * 1024, "application/octet-stream"
+    if p == "/tags" and method == "POST":
+        return 201, json.dumps({"uid": 1}).encode(), "application/json"
+    if p.startswith("/tags/") and method == "DELETE":
+        return 204, b"", "application/json"
     if p in ("/bzz", "/bytes", "/chunks") and method == "POST":
         return 201, json.dumps({"reference": "cd" * 32}).encode(), "application/json"
     return 404, b'{"message":"Not Found","code":404}', "application/json"

@@ -48,6 +48,9 @@ SLOT_CLASSES = ("user", "transfer", "committed", "background")
 REQUEST_CLASSES = ("user", "transfer", "committed")
 # Bee paths whose calls move data: uploads, and downloads that stream a body.
 TRANSFER_PATHS = ("bzz", "bytes", "chunks")
+# Bee paths whose state-changing calls spend nothing and change no data: an
+# upload tag's create and delete (#818). They do not set change_sent.
+NO_SPEND_PATHS = ("tags",)
 
 
 class BeeBusyError(httpx2.TransportError):
@@ -70,9 +73,9 @@ class RequestGateState:
         # Settlement of this request's payment was started: from here on its
         # outcome may be unknown, so its answer must never be replaced.
         self.payment_attempted = False
-        # A Bee call that can change state (any method but GET and HEAD: a
-        # purchase, a top-up, an upload) got a slot and was handed to the
-        # transport. Whatever happened to it, "nothing was charged" is no
+        # A Bee call that can change state (any method but GET and HEAD, and
+        # not an upload tag's create or delete: a purchase, a top-up, an
+        # upload) got a slot and was handed to the transport. Whatever happened to it, "nothing was charged" is no
         # longer known to be true.
         self.change_sent = False
 
@@ -132,13 +135,21 @@ def is_bee_request(request: httpx2.Request) -> bool:
     return (url.scheme, (url.host or "").lower(), port) == _bee_origin()
 
 
-def is_transfer(request: httpx2.Request) -> bool:
+def _first_segment(request: httpx2.Request) -> str:
     path = request.url.path
     base = _bee_base_path()
     if base and path.startswith(base):
         path = path[len(base):]
-    first = path.lstrip("/").split("/", 1)[0]
-    return first in TRANSFER_PATHS
+    return path.lstrip("/").split("/", 1)[0]
+
+
+def is_transfer(request: httpx2.Request) -> bool:
+    return _first_segment(request) in TRANSFER_PATHS
+
+
+def may_change_state(request: httpx2.Request) -> bool:
+    """A call that may have spent BZZ or changed data once sent; see change_sent."""
+    return request.method not in ("GET", "HEAD") and _first_segment(request) not in NO_SPEND_PATHS
 
 
 def slot_class(request: httpx2.Request) -> str:
@@ -318,7 +329,7 @@ class GatedTransport(httpx2.AsyncBaseTransport):
         if not settings.BEE_CALL_GATE_ENABLED or not is_bee_request(request):
             return await self.inner.handle_async_request(request)
         slot = await bee_call_gate.acquire(slot_class(request))
-        if request.method not in ("GET", "HEAD"):
+        if may_change_state(request):
             state = _request_state.get()
             if state is not None:
                 state.change_sent = True
