@@ -4,6 +4,7 @@ import datetime
 import time
 import httpx2
 import logging
+import re
 import sys
 from typing import Iterable, List, Dict, Any, NamedTuple, Optional, Tuple
 from urllib.parse import quote, urljoin
@@ -208,8 +209,95 @@ async def purchase_postage_stamp(amount: int, depth: int, label: Optional[str] =
         raise ValueError(f"Could not parse stamp purchase response: {e}") from e
 
 
+_TX_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+# PostageStamp.createBatch(address _owner, uint256 _initialBalancePerChunk,
+# uint8 _depth, uint8 _bucketDepth, bytes32 _nonce, bool _immutable).
+_CREATE_BATCH_TYPES = ["address", "uint256", "uint8", "uint8", "bytes32", "bool"]
+_CREATE_BATCH_SIGNATURE = b"createBatch(address,uint256,uint8,uint8,bytes32,bool)"
+
+
+class ReceiptTimeout(NamedTuple):
+    """Bee's createBatch transaction for a purchase whose receipt wait timed out (#815)."""
+    tx_hash: str
+    batch_id: str
+
+
+async def batch_id_from_receipt_timeout(e: BaseException, depth: int, amount: int,
+                                        attempts: int = 3, interval: float = 2.0) -> Optional[ReceiptTimeout]:
+    """The batch ID a purchase that Bee answered 504 will have, or None (#815).
+
+    From v2.8.4, Bee waits at most 120 s for the createBatch receipt and then
+    answers 504 with the transaction hash in `txHash`. A batch mined later is
+    stored with the label "recovered", so the purchase label never appears.
+
+    The batch ID is keccak256(abi.encode(sender, nonce)) (PostageStamp
+    createBatch). Bee sends createBatch from its own wallet with `_owner` set to
+    that same wallet and a random 32-byte `_nonce`, and keeps the transaction it
+    sent: GET /transactions/{txHash} returns its calldata. The ID derived from
+    that calldata belongs to this purchase and to no other, because the nonce is
+    random and only this purchase's transaction carries it. Resending the
+    transaction with new fees keeps the calldata, so the ID holds whichever
+    hash is mined.
+
+    Only trusted when the calldata is a createBatch with this purchase's depth
+    and amount: a 504 can also carry the hash of an expireLimited transaction
+    Bee sends first. Any other case (another status, no or malformed body or
+    txHash, the transaction lookup failing) returns None, and the caller falls
+    back to the label lookup.
+    """
+    if not isinstance(e, httpx2.HTTPStatusError) or e.response is None or e.response.status_code != 504:
+        return None
+    try:
+        body = e.response.json()
+    except Exception:
+        return None
+    tx_hash = body.get("txHash") if isinstance(body, dict) else None
+    if not isinstance(tx_hash, str) or not _TX_HASH_RE.match(tx_hash):
+        return None
+
+    api_url = urljoin(str(settings.SWARM_BEE_API_URL), f"transactions/{tx_hash}")
+    data = None
+    for attempt in range(max(1, attempts)):
+        try:
+            response = await get_client().get(api_url, timeout=10)
+            if response.status_code == 404:
+                logger.warning(f"Bee does not know transaction {tx_hash} from its 504; using the label lookup")
+                return None
+            response.raise_for_status()
+            info = response.json()
+            data = info.get("data") if isinstance(info, dict) else None
+            break
+        except Exception as lookup_error:
+            logger.warning(f"Reading Bee transaction {tx_hash} failed: {exc_text(lookup_error)}")
+            if attempt + 1 < max(1, attempts):
+                await asyncio.sleep(interval)
+    if not isinstance(data, str):
+        return None
+
+    try:
+        from eth_abi import decode as abi_decode
+        from eth_utils import keccak
+        from app.services.gnosis_chain import compute_batch_id
+        raw = bytes.fromhex(data[2:] if data.startswith(("0x", "0X")) else data)
+        if raw[:4] != keccak(_CREATE_BATCH_SIGNATURE)[:4]:
+            logger.warning(f"Bee transaction {tx_hash} from a 504 is not a createBatch; using the label lookup")
+            return None
+        owner, initial_balance, tx_depth, _bucket_depth, nonce, _immutable = abi_decode(
+            _CREATE_BATCH_TYPES, raw[4:])
+    except Exception as decode_error:
+        logger.warning(f"Could not decode Bee transaction {tx_hash}: {exc_text(decode_error)}")
+        return None
+    if int(initial_balance) != int(amount) or int(tx_depth) != int(depth):
+        logger.warning(f"Bee transaction {tx_hash} from a 504 is a createBatch for another amount or depth; "
+                       "using the label lookup")
+        return None
+    batch_id = compute_batch_id(owner, nonce)[2:].lower()
+    return ReceiptTimeout(tx_hash=tx_hash, batch_id=batch_id)
+
+
 async def find_purchased_batch(label: str, depth: int, amount: int, is_known, min_block: Optional[int],
-                               wait_seconds: float, interval: float = 3.0) -> Optional[str]:
+                               wait_seconds: float, interval: float = 3.0,
+                               batch_id: Optional[str] = None) -> Optional[str]:
     """Find a batch whose purchase response was lost (#400).
 
     When Bee's POST /stamps gives no answer, the purchase may still go through.
@@ -220,16 +308,24 @@ async def find_purchased_batch(label: str, depth: int, amount: int, is_known, mi
     node's block when the purchase started), so an older batch can never match.
 
     Bee labels a batch it learns about only from the chain "recovered". Those
-    are NOT matched: nothing ties one to this purchase rather than to another
-    purchase in flight at the same time, so a lost purchase that surfaces that
-    way goes to the refund path instead.
+    are NOT matched by depth and amount: nothing ties one to this purchase
+    rather than to another purchase in flight at the same time. The one
+    exception is `batch_id`: the exact ID derived from this purchase's own
+    createBatch transaction (batch_id_from_receipt_timeout, #815). A batch
+    with that ID matches whatever its label, with the same other conditions.
 
     Polls for up to wait_seconds, because a new batch appears only once Bee has
     seen it on-chain. A failed poll counts as "not found yet". Returns None
     unless exactly one batch matches.
     """
+    expected = batch_id.lower() if batch_id else None
+
     def matches(s: Dict[str, Any]) -> bool:
-        return (bool(s.get("batchID")) and s.get("label") == label
+        if not s.get("batchID"):
+            return False
+        by_label = s.get("label") == label
+        by_id = expected is not None and str(s["batchID"]).lower() == expected
+        return ((by_label or by_id)
                 and coerce_int(s.get("depth"), -1) == depth and str(s.get("amount")) == str(amount)
                 and (min_block is None or coerce_int(s.get("blockNumber"), -1) >= min_block)
                 and not is_known(s["batchID"]))
@@ -780,6 +876,75 @@ def validate_redundancy_level(level: int) -> None:
         )
 
 
+# How long the gateway waits for Bee to answer an upload. On a direct upload
+# (deferred=false) Bee answers only after the network has taken the data.
+UPLOAD_TIMEOUT_SECONDS = 60
+COLLECTION_UPLOAD_TIMEOUT_SECONDS = 120
+CHUNK_UPLOAD_TIMEOUT_SECONDS = 60
+
+# Bee 2.8.4+ answers a direct upload with 500 {"message": "could not sync
+# chunk"} when no node at the chunk's full storage radius gave a receipt
+# (#816; Bee v2.8.5 pkg/api/api.go:143, sent from bzz.go, dirs.go, chunk.go
+# and bytes.go). Bee 2.8.1 has no such answer.
+BEE_COULD_NOT_SYNC_TEXT = "could not sync chunk"
+
+_DEFERRED_HINT = (
+    " Or upload with deferred=true: Bee then stores the data on its own node first "
+    "and sends it to the network in the background, without confirming that it arrives."
+)
+
+
+def is_bee_could_not_sync(exc: BaseException) -> bool:
+    """True when Bee refused an upload with 500 "could not sync chunk" (#816).
+
+    Reads the "message" field of Bee's JSON error body. Any other status, body
+    or message, or a body that is not JSON, is False.
+    """
+    if not isinstance(exc, httpx2.HTTPStatusError):
+        return False
+    response = getattr(exc, "response", None)
+    if response is None or response.status_code != 500:
+        return False
+    try:
+        body = response.json()
+    except Exception:
+        return False
+    message = body.get("message") if isinstance(body, dict) else None
+    return isinstance(message, str) and BEE_COULD_NOT_SYNC_TEXT in message.strip().lower()
+
+
+def is_upload_read_timeout(exc: BaseException) -> bool:
+    """True when Bee took the upload but did not answer in time.
+
+    Only httpx2.ReadTimeout: a connect, write or pool timeout, or a refused
+    Bee call slot, says nothing about Bee storing the data.
+    """
+    return isinstance(exc, httpx2.ReadTimeout)
+
+
+def upload_sync_failed_detail(deferred: bool) -> Dict[str, str]:
+    """The error detail for a Bee "could not sync chunk" refusal (#816)."""
+    message = (
+        "The Bee node could not store the data at enough of the network nodes "
+        "responsible for it, and returned no reference (Bee: \"could not sync chunk\"). "
+        "Retry later."
+    )
+    if not deferred:
+        message += _DEFERRED_HINT
+    return {"code": "UPLOAD_SYNC_FAILED", "message": message}
+
+
+def upload_timeout_detail(timeout_seconds: int, deferred: bool) -> Dict[str, str]:
+    """The error detail for an upload Bee did not answer in time (#816)."""
+    message = (
+        f"The Bee node did not confirm the upload within {timeout_seconds} seconds. "
+        "The data may be partly stored, or not stored. Retry later."
+    )
+    if not deferred:
+        message += _DEFERRED_HINT
+    return {"code": "UPLOAD_TIMEOUT", "message": message}
+
+
 async def upload_data_to_swarm(
     data: bytes,
     stamp_id: str,
@@ -823,7 +988,7 @@ async def upload_data_to_swarm(
 
     try:
         client = get_client()
-        response = await client.post(api_url, content=data, headers=headers, timeout=60)
+        response = await client.post(api_url, content=data, headers=headers, timeout=UPLOAD_TIMEOUT_SECONDS)
         response.raise_for_status()
 
         response_json = response.json()
@@ -880,7 +1045,8 @@ async def upload_chunk_to_swarm(
 
     try:
         client = get_client()
-        response = await client.post(api_url, content=chunk_bytes, headers=headers, timeout=60)
+        response = await client.post(api_url, content=chunk_bytes, headers=headers,
+                                     timeout=CHUNK_UPLOAD_TIMEOUT_SECONDS)
         response.raise_for_status()
 
         response_json = response.json()
@@ -1809,7 +1975,8 @@ async def upload_collection_to_swarm(
     try:
         # Use longer timeout for collections (may contain many files)
         client = get_client()
-        response = await client.post(api_url, content=tar_data, headers=headers, timeout=120)
+        response = await client.post(api_url, content=tar_data, headers=headers,
+                                     timeout=COLLECTION_UPLOAD_TIMEOUT_SECONDS)
         response.raise_for_status()
 
         response_json = response.json()
