@@ -23,7 +23,14 @@ from app.services.metrics import (
     chunk_uploads_total,
 )
 from app.services.http_client import exc_text
-from app.services.swarm_api import upload_chunk_to_swarm
+from app.services.swarm_api import (
+    CHUNK_UPLOAD_TIMEOUT_SECONDS,
+    is_bee_could_not_sync,
+    is_upload_read_timeout,
+    upload_chunk_to_swarm,
+    upload_sync_failed_detail,
+    upload_timeout_detail,
+)
 from app.x402.audit import AuditEventType, log_audit_event
 from app.x402.middleware import get_client_ip
 
@@ -438,6 +445,14 @@ async def upload_chunk(
         chunk_uploads_total.labels(status="error", mode=mode).inc()
         if isinstance(e, httpx2.HTTPError):
             logger.error(f"Failed to forward chunk to Swarm API: {exc_text(e)}")
+            # Bee 2.8.4+ refused the direct upload, or Bee took the chunk and
+            # did not answer in time (#816).
+            if is_bee_could_not_sync(e):
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                                    detail=upload_sync_failed_detail(deferred))
+            if is_upload_read_timeout(e):
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                                    detail=upload_timeout_detail(CHUNK_UPLOAD_TIMEOUT_SECONDS, deferred))
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Could not forward the chunk. The Bee node may be unavailable or the stamp invalid.",

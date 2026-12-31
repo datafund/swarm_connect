@@ -38,6 +38,12 @@ from app.services.swarm_api import (
     TarSummary,
     validate_stamp_for_upload,
     check_upload_failure_reason,
+    is_bee_could_not_sync,
+    is_upload_read_timeout,
+    upload_sync_failed_detail,
+    upload_timeout_detail,
+    UPLOAD_TIMEOUT_SECONDS,
+    COLLECTION_UPLOAD_TIMEOUT_SECONDS,
     StampValidationError,
     BeeResponseError,
     REDUNDANCY_LEVELS
@@ -840,6 +846,12 @@ async def upload_data(
     except httpx2.HTTPError as e:
         uploads_total.labels(status="error").inc()
         logger.error(f"Swarm API error during upload: {exc_text(e)}")
+        # Bee 2.8.4+ refused the direct upload: the network did not take the
+        # data. Not a stamp problem, so answered before the stamp diagnosis,
+        # which could otherwise report a nearly full stamp instead (#816).
+        if is_bee_could_not_sync(e):
+            raise HTTPException(status_code=502, detail={
+                **upload_sync_failed_detail(deferred), "stamp_id": stamp_id})
         # Check if the failure was due to stamp issues
         failure_info = await check_upload_failure_reason(stamp_id, str(e))
         if failure_info:
@@ -852,6 +864,9 @@ async def upload_data(
                 "stamp_status": failure_info.get("stamp_status")
             }
             raise HTTPException(status_code=400, detail=detail)
+        if is_upload_read_timeout(e):
+            raise HTTPException(status_code=502, detail={
+                **upload_timeout_detail(UPLOAD_TIMEOUT_SECONDS, deferred), "stamp_id": stamp_id})
         raise HTTPException(status_code=502, detail="Failed to upload data to Swarm. The Bee node may be unavailable.")
     except ValueError as e:
         uploads_total.labels(status="error").inc()
@@ -1486,6 +1501,10 @@ async def upload_manifest(
     except httpx2.HTTPError as e:
         uploads_total.labels(status="error").inc()
         logger.error(f"Swarm API error during manifest upload: {exc_text(e)}")
+        # As for POST /data/: not a stamp problem (#816).
+        if is_bee_could_not_sync(e):
+            raise HTTPException(status_code=502, detail={
+                **upload_sync_failed_detail(deferred), "stamp_id": stamp_id})
         failure_info = await check_upload_failure_reason(stamp_id, str(e))
         if failure_info:
             detail = {
@@ -1496,6 +1515,9 @@ async def upload_manifest(
                 "stamp_status": failure_info.get("stamp_status")
             }
             raise HTTPException(status_code=400, detail=detail)
+        if is_upload_read_timeout(e):
+            raise HTTPException(status_code=502, detail={
+                **upload_timeout_detail(COLLECTION_UPLOAD_TIMEOUT_SECONDS, deferred), "stamp_id": stamp_id})
         raise HTTPException(status_code=502, detail="Failed to upload collection to Swarm. The Bee node may be unavailable.")
     except ValueError as e:
         uploads_total.labels(status="error").inc()
