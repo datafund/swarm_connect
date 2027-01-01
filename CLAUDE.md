@@ -153,7 +153,7 @@ Stamp propagation:
 - `STAMP_PROPAGATION_SECONDS`: Expected propagation delay after purchase in seconds (default: `120`)
 
 Security settings:
-- `MAX_UPLOAD_SIZE_MB`: Maximum file upload size in megabytes (default: `10`)
+- `MAX_UPLOAD_SIZE_MB`: Maximum file upload size in megabytes (default: `10`). A `sign=notary` upload is held to it again after signing, which indents the document and can make it many times larger: `sign_document(max_bytes=...)` checks the size while writing and stops as soon as it passes the limit, so the route answers 413 `FILE_TOO_LARGE` without building the whole signed document (#778). Output within the limit is byte-identical to `json.dumps(indent=2)`
 - `MAX_JSON_BODY_BYTES`: Maximum request body size in bytes, for every Content-Type, not only JSON (#717); multipart uploads to the data upload routes and chunk uploads are exempt (default: `1048576` / 1 MB)
 - `MAX_JSON_DEPTH`: Maximum JSON nesting depth of a JSON request body (default: `20`). Multipart uploads are not covered; a `sign=notary` document has its own limit, `NOTARY_MAX_JSON_DEPTH`
 - `RATE_LIMIT_ENABLED`: Enable per-IP rate limiting (default: `true`)

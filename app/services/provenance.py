@@ -4,6 +4,7 @@ Document processing service for provenance signing.
 
 Validates JSON documents and adds notary signatures with timestamps.
 """
+import io
 import json
 import logging
 from dataclasses import dataclass
@@ -40,6 +41,14 @@ class DocumentTooDeepError(DocumentValidationError):
             f"Document nests objects and arrays too deeply. "
             f"Maximum depth is {max_depth} levels."
         )
+
+
+class SignedDocumentTooLargeError(ProvenanceError):
+    """Raised when the signed document would be larger than max_bytes (#778)."""
+
+    def __init__(self, max_bytes: int):
+        super().__init__(f"Signed document exceeds {max_bytes} bytes.")
+        self.max_bytes = max_bytes
 
 
 class NotaryNotEnabledError(ProvenanceError):
@@ -174,7 +183,8 @@ class ProvenanceService:
     def sign_document(
         self,
         raw_content: bytes,
-        timestamp: Optional[datetime] = None
+        timestamp: Optional[datetime] = None,
+        max_bytes: Optional[int] = None
     ) -> SignedDocument:
         """
         Sign a document with the notary key.
@@ -182,6 +192,9 @@ class ProvenanceService:
         Args:
             raw_content: Raw bytes of the JSON document
             timestamp: Optional timestamp. If None, uses current UTC time.
+            max_bytes: Optional limit on the signed document's UTF-8 size.
+                Writing stops as soon as it is passed, so a document that
+                grows far beyond it when indented is never built in full.
 
         Returns:
             SignedDocument with notary signature added
@@ -190,6 +203,7 @@ class ProvenanceService:
             NotaryNotEnabledError: If notary signing is not enabled
             DocumentValidationError: If document is invalid
             SigningServiceError: If signing fails
+            SignedDocumentTooLargeError: If the signed document is over max_bytes
         """
         if not settings.NOTARY_ENABLED:
             raise NotaryNotEnabledError("Notary signing is not enabled. Set NOTARY_ENABLED=true.")
@@ -232,10 +246,10 @@ class ProvenanceService:
         output_document = document.copy()
         output_document["signatures"] = existing_signatures + [notary_signature]
 
-        # Serialize to JSON. With indent, json.dumps uses the pure-Python
-        # encoder, which recurses once per level: the same fallback (#695).
+        # Serialize to JSON. With indent, the encoder is the pure-Python one,
+        # which recurses once per level: the same fallback (#695).
         try:
-            output_json = json.dumps(output_document, indent=2)
+            output_json = _dumps_indented(output_document, max_bytes)
         except RecursionError:
             raise DocumentTooDeepError(settings.NOTARY_MAX_JSON_DEPTH)
 
@@ -308,6 +322,26 @@ class ProvenanceService:
             return False, "Signature verification failed"
 
         return True, None
+
+
+def _dumps_indented(document: Any, max_bytes: Optional[int]) -> str:
+    """json.dumps(document, indent=2), stopped once it passes max_bytes (#778).
+
+    Indenting can make a document many times larger than the request that
+    carried it (a deeply nested array gains two spaces per level on every
+    line), so the size is checked while writing rather than after. The chunks
+    are exactly the ones json.dumps joins, so the output is byte-identical.
+    ensure_ascii is on (the json.dumps default), so every character is one
+    UTF-8 byte and the character count is the stored size.
+    """
+    out = io.StringIO()
+    size = 0
+    for chunk in json.JSONEncoder(indent=2).iterencode(document):
+        size += len(chunk)
+        if max_bytes is not None and size > max_bytes:
+            raise SignedDocumentTooLargeError(max_bytes)
+        out.write(chunk)
+    return out.getvalue()
 
 
 # Singleton instance (lazy initialization)
