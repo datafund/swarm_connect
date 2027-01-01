@@ -129,7 +129,7 @@ Switching `PAYMENT-REQUIRED` on switches v2-capable clients to v2, and switching
    gh variable set X402_PROTOCOL_VERSIONS --repo datafund/swarm_connect --env staging --body 1,2
    ```
 
-2. Redeploy (push to `dev`, or re-run the deploy workflow on `dev`). The deploy check (`python -m app.x402.check_config`) runs the startup check above with the new value, before the running gateway is stopped. If the facilitator does not list v2 `exact` on the network, the run fails with `x402 configuration refused` and the old gateway keeps serving. A value other than `1`, `1,2` or `2` fails it with `x402 configuration check could not run` (a settings error that names `X402_PROTOCOL_VERSIONS`), also before the gateway is touched.
+2. Redeploy (push to `dev`, or re-run the deploy workflow on `dev`). The deploy check (`python -m app.x402.check_config`) runs the startup check above with the new value, before the running gateway is stopped. If the facilitator does not list v2 `exact` on the network, the run fails with `x402 or notary configuration refused` and the old gateway keeps serving. A value other than `1`, `1,2` or `2` fails it with `x402 or notary configuration check could not run` (a settings error that names `X402_PROTOCOL_VERSIONS`), also before the gateway is touched.
 3. Check `GET /health`: `x402.versions` is `[1, 2]`, and a 402 from a paid route carries `PAYMENT-REQUIRED`.
 4. For production, do the same with `--env production` and a push to `main`.
 

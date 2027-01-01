@@ -322,7 +322,7 @@ Always handle these error codes:
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `NOTARY_ENABLED` | No | `false` | Master switch for notary feature |
-| `NOTARY_PRIVATE_KEY` | Yes (if enabled) | - | Hex-encoded Ethereum private key |
+| `NOTARY_PRIVATE_KEY` | Yes (if enabled) | - | Hex-encoded Ethereum private key. With the notary enabled, checked at startup: missing, malformed or published-example keys stop the gateway from starting |
 | `NOTARY_MAX_JSON_DEPTH` | No | `64` | Deepest nesting of objects and arrays accepted in a signed document (1 to 1000, checked at startup). Separate from `MAX_JSON_DEPTH`, which limits JSON request bodies |
 
 **Example `.env` configuration:**
@@ -395,21 +395,18 @@ Monitor these logs for:
 
 ### Troubleshooting
 
-**Notary not available (enabled but not configured):**
-```json
-{
-  "enabled": true,
-  "available": false,
-  "message": "Notary is enabled but not configured (missing NOTARY_PRIVATE_KEY)."
-}
-```
-Solution: Set `NOTARY_PRIVATE_KEY` in your environment.
+**The gateway does not start with the notary enabled:**
 
-**Invalid private key:**
+With `NOTARY_ENABLED=true`, the gateway checks `NOTARY_PRIVATE_KEY` at startup and refuses to start without a usable key. The error names the setting and the reason, never the key:
 ```
-ERROR:    Failed to initialize SigningService: Invalid private key
+RuntimeError: Refusing to start with notary enabled: NOTARY_PRIVATE_KEY is not set; generate a key with scripts/generate_notary_key.py, or set NOTARY_ENABLED=false
 ```
-Solution: Ensure the key is valid hex (64 characters, no `0x` prefix).
+The reason is one of:
+- `NOTARY_PRIVATE_KEY is not set`: the variable is missing or empty.
+- `NOTARY_PRIVATE_KEY is malformed (expected a private key of up to 64 hexadecimal characters, optionally prefixed with 0x)`: not a valid private key, for example longer than 64 hexadecimal characters, zero, or containing a character that is not hexadecimal, such as a space. Shorter keys are zero-padded and accepted.
+- `NOTARY_PRIVATE_KEY is a key that was published as a documentation example`: anyone could sign with it.
+
+Solution: generate a key with `scripts/generate_notary_key.py` and set it, or set `NOTARY_ENABLED=false`. The deploy workflow runs the same check before it replaces the running gateway, so a refused key fails the deploy with `x402 or notary configuration refused` and the old gateway keeps serving.
 
 **Key too short:**
 Keys shorter than 32 bytes are automatically zero-padded, but it's best practice to use a full 64-character hex key.
