@@ -698,11 +698,14 @@ def _replay_response(entry: dict, payer: str) -> Optional[Response]:
 
     Stored headers are replayed only if their name is one the store keeps and
     their value is printable ASCII; X-Payment-Transaction only if it is a
-    valid hash (settlement.valid_transaction), else "unknown". An entry
+    valid hash (settlement.valid_transaction), else "unknown"; a stored v1
+    X-PAYMENT-RESPONSE is checked again (middleware.recheck_stored_v1_receipt,
+    #651) when it can be read as one. An entry
     written before those checks, or damaged on disk, can never make a replay
     raise or carry a CR/LF: a status, headers or body that cannot be used
     give None, and the caller answers "result not stored" instead.
     """
+    from app.x402.middleware import recheck_stored_v1_receipt
     from app.x402.settlement import valid_transaction
     stored = entry.get("headers")
     status = entry.get("status")
@@ -720,6 +723,10 @@ def _replay_response(entry: dict, payer: str) -> Optional[Response]:
             continue
         if name.lower() == "x-payment-transaction":
             value = valid_transaction(value) or "unknown"
+        elif name.lower() == "x-payment-response" and (rechecked := recheck_stored_v1_receipt(value, payer)):
+            # Checked again (#651): an older entry holds the facilitator's
+            # v1 answer unchecked.
+            value = rechecked
         elif not _safe_header_value(value):
             continue
         headers[name] = value

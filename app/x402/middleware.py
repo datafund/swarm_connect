@@ -13,6 +13,7 @@ ensuring malformed requests get 422 errors instead of 402.
 The x402 v1 types and the facilitator client are the gateway's own
 (models_v1.py, facilitator_client.py, #604).
 """
+import base64
 import json
 import re
 import asyncio
@@ -374,19 +375,75 @@ def decode_payment_header(header_value: str) -> Optional[PaymentPayload]:
         return None
 
 
-def encode_payment_response(settle_response: SettleResponse) -> str:
+def checked_v1_receipt(fields, verified_payer: Optional[str]) -> dict:
+    """The X-PAYMENT-RESPONSE fields to send for a v1 settle answer (#651).
+
+    `fields` holds the answer by its JSON names. A valid answer is returned
+    as it came, so it is encoded byte for byte as before (the #599 goldens).
+    Anything else is treated as settlement.checked_settlement treats an
+    unusable `transaction`, so no facilitator text of any size or type
+    reaches the header, or the Idempotency-Key store that keeps it
+    (`transaction` itself is checked by checked_settlement on every settle
+    path, and by recheck_stored_v1_receipt for a stored receipt):
+    - network: kept if None or a known x402 network, else the configured one;
+    - payer: kept if None or a 0x address, else `verified_payer` (None if
+      that is not one either);
+    - errorReason: kept if None or a short machine code (the #576 grammar,
+      settlement.public_facilitator_reason), else None.
+    """
+    from app.x402.settlement import public_facilitator_reason
+    network, payer, reason = fields.get("network"), fields.get("payer"), fields.get("errorReason")
+    if not (network is None or (isinstance(network, str) and to_caip2(network) is not None)):
+        network = to_v1(settings.X402_NETWORK)
+    if not (payer is None or (isinstance(payer, str) and _STRICT_ADDRESS.match(payer))):
+        payer = verified_payer if isinstance(verified_payer, str) and _STRICT_ADDRESS.match(verified_payer) else None
+    if not (reason is None or public_facilitator_reason(reason) == reason):
+        reason = None
+    success = fields.get("success")
+    return {"success": success if isinstance(success, bool) else bool(success),
+            "errorReason": reason, "transaction": fields.get("transaction"), "network": network, "payer": payer}
+
+
+def _encode_v1_receipt(fields: dict) -> str:
+    return safe_base64_encode(json.dumps(fields).encode("utf-8"))
+
+
+def encode_payment_response(settle_response: SettleResponse, request=None) -> str:
     """
     Encode a settlement response for the X-PAYMENT-RESPONSE header.
 
+    The facilitator's fields are checked first (checked_v1_receipt, #651);
+    an unusable payer is replaced by the request's verified payer.
+
     Args:
         settle_response: The settlement response from the facilitator
+        request: The paid request, for its verified payer (optional)
 
     Returns:
         Base64-encoded JSON string
     """
-    response_dict = settle_response.model_dump(by_alias=True)
-    response_json = json.dumps(response_dict)
-    return safe_base64_encode(response_json.encode("utf-8"))
+    fields = {name: getattr(settle_response, attr, None) for name, attr in (
+        ("success", "success"), ("errorReason", "error_reason"), ("transaction", "transaction"),
+        ("network", "network"), ("payer", "payer"))}
+    return _encode_v1_receipt(checked_v1_receipt(fields, _receipt_payer(request) if request is not None else None))
+
+
+def recheck_stored_v1_receipt(value, verified_payer: Optional[str]) -> Optional[str]:
+    """A stored X-PAYMENT-RESPONSE checked again for an Idempotency-Key
+    replay (#651): an entry written before the check holds the facilitator's
+    answer unchecked. None if it cannot be read as a JSON object; the caller
+    then keeps its earlier rule for stored headers (printable ASCII only)."""
+    try:
+        fields = json.loads(base64.b64decode(value, validate=True).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(fields, dict):
+        return None
+    from app.x402.settlement import valid_transaction
+    tx = fields.get("transaction")
+    if not (tx is None or tx == "" or valid_transaction(tx) is not None):
+        fields["transaction"] = None
+    return _encode_v1_receipt(checked_v1_receipt(fields, verified_payer))
 
 
 _STRICT_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}\Z")
@@ -404,7 +461,10 @@ def _receipt_payer(request) -> Optional[str]:
     try:
         signer = getattr(state, "x402_payment").exact_payload.authorization.from_
     except Exception:
-        signer = None
+        try:    # a v1 payment (#651)
+            signer = getattr(state, "x402_payment").payload.authorization.from_
+        except Exception:
+            signer = None
     signer = signer if isinstance(signer, str) and _STRICT_ADDRESS.match(signer) else None
     if isinstance(payer, str) and _STRICT_ADDRESS.match(payer):
         return signer if signer is not None and signer.lower() == payer.lower() else payer
@@ -776,7 +836,7 @@ class X402Middleware(BaseHTTPMiddleware):
             if receipt is not None:
                 new_response.headers[PAYMENT_RESPONSE_HEADER] = receipt
         else:
-            new_response.headers[X_PAYMENT_RESPONSE_HEADER] = encode_payment_response(settlement)
+            new_response.headers[X_PAYMENT_RESPONSE_HEADER] = encode_payment_response(settlement, request)
         new_response.headers["X-Payment-Mode"] = "paid"
         new_response.headers["X-Payment-Transaction"] = tx_hash
         if not ok:
