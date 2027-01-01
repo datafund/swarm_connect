@@ -149,7 +149,7 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
     try:
         pf = await gnosis_chain_client.preflight(required_plur=total_cost_plur)
     except Exception as e:
-        logger.error(f"for-owner: signer preflight failed: {e}")
+        logger.error(f"for-owner: signer preflight failed: {exc_text(e)}")
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="Could not read the gateway signer wallet balance.")
     if pf["is_critical"]:
@@ -205,7 +205,7 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
         # state is unknown, so nothing is sent and nothing is settled.
         spend_budget_tracker.release_hold(hold)
         metrics.for_owner_batches_total.labels(status="error").inc()
-        logger.error(f"for-owner: could not check the signer before payment: {e}")
+        logger.error(f"for-owner: could not check the signer before payment: {exc_text(e)}")
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             headers={"Retry-After": SIGNER_RETRY_AFTER_SECONDS}, detail={
             "code": "SIGNER_STATE_UNAVAILABLE",
@@ -274,8 +274,9 @@ async def create_batch_for_owner(body: StampForOwnerRequest, request: Request) -
         # hold, since it may still mine.
         spend_budget_tracker.release_hold(hold)
         # The exception text is RPC and contract internals (#104, #380); it is
-        # logged for the operator and not returned to the caller.
-        logger.error(f"for-owner: createBatch failed: {e}")
+        # logged for the operator, by type and status only (#708), and not
+        # returned to the caller.
+        logger.error(f"for-owner: createBatch failed: {exc_text(e)}")
         if settled:
             raise _paid_not_delivered(request, "createBatch failed")
         metrics.for_owner_batches_total.labels(status="error").inc()

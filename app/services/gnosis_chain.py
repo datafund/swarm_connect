@@ -29,6 +29,7 @@ from eth_utils import keccak, to_checksum_address
 from web3 import Web3
 
 from app.core.config import settings
+from app.services.http_client import exc_text
 
 logger = logging.getLogger(__name__)
 
@@ -248,8 +249,9 @@ class GnosisChainClient:
             })
         except Exception as e:
             # Nothing was sent (gas estimation or nonce lookup failed). Raised
-            # as GnosisChainError so callers know no BZZ can have moved.
-            raise GnosisChainError(f"could not prepare transaction: {e}") from e
+            # as GnosisChainError so callers know no BZZ can have moved. The
+            # RPC error's text can carry GNOSIS_RPC_URL and its key (#708).
+            raise GnosisChainError(f"could not prepare transaction: {exc_text(e)}") from e
         if gas_floor and "gas" in tx:
             wanted = max(int(tx["gas"] * gas_margin), gas_floor)
             tx["gas"] = max(int(tx["gas"]), min(wanted, CREATE_BATCH_GAS_CAP))
@@ -377,7 +379,7 @@ class GnosisChainClient:
             raise SignerStateUnavailable(
                 f"signer state not read within {SIGNER_CHECK_TIMEOUT_SECONDS} s") from e
         except Exception as e:
-            raise SignerStateUnavailable(f"could not read signer state: {e}") from e
+            raise SignerStateUnavailable(f"could not read signer state: {exc_text(e)}") from e
 
     async def create_batch(self, owner: str, initial_balance_per_chunk: int, depth: int,
                            bucket_depth: int = BUCKET_DEPTH, immutable: bool = False,
