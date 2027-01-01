@@ -584,7 +584,8 @@ class Settings(BaseSettings):
     # header with fewer entries than the setting falls back to the direct peer.
     TRUSTED_PROXY_HOPS: int = 1
 
-    # The connection peers whose X-Forwarded-For is read (#723), comma-separated
+    # The connection peers whose X-Forwarded-For is read (#723), and whose
+    # X-Forwarded-Proto sets the request scheme (#721), comma-separated
     # networks or addresses. From any other peer the header is ignored and the
     # peer itself is the caller, so a caller who reaches the gateway without
     # going through the proxy cannot pick a new identity per request. The

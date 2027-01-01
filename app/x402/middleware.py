@@ -113,7 +113,7 @@ def is_protected_endpoint(method: str, path: str) -> bool:
 # callers and tests import it from this module. Both copies used to take the
 # FIRST X-Forwarded-For entry, which is the one furthest from us and is
 # caller-controlled if any proxy appends rather than replaces.
-from app.core.client_ip import get_client_ip  # noqa: F401,E402
+from app.core.client_ip import forwarded_proto, get_client_ip  # noqa: F401,E402
 
 
 def public_url(request: Request) -> str:
@@ -122,18 +122,19 @@ def public_url(request: Request) -> str:
     Behind Caddy the gateway receives plain HTTP, so `request.url` reads
     `http://...` and a 402's `resource` named a URL the client never called
     (#385). Caddy sets X-Forwarded-Proto and passes the original Host through;
-    the proto is honoured only when TRUSTED_PROXY_HOPS says a proxy is there,
-    because without one any caller could set it.
+    the proto is honoured only when TRUSTED_PROXY_HOPS says a proxy is there
+    and the direct peer is in TRUSTED_PROXY_CIDRS, because from anyone else it
+    is the caller's own text (`forwarded_proto`, the rule
+    ForwardedProtoMiddleware applies to the whole app, #721).
 
     Uvicorn's --proxy-headers would do this too, but it also rewrites the
     client address from X-Forwarded-For, which app.core.client_ip already
     interprets by its own rules.
     """
     url = request.url
-    if int(settings.TRUSTED_PROXY_HOPS) > 0:
-        proto = request.headers.get("X-Forwarded-Proto", "").split(",")[-1].strip().lower()
-        if proto in ("http", "https"):
-            url = url.replace(scheme=proto)
+    proto = forwarded_proto(request)
+    if proto is not None:
+        url = url.replace(scheme=proto)
     return str(url)
 
 

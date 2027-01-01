@@ -68,8 +68,15 @@ each time. Now the header is read only when the direct peer is in
 peer); from any other peer it is ignored and the peer is the caller. Such a
 request is logged once per peer (up to 256 peers), without the header value,
 so a list that leaves out the real proxy shows up in the logs instead of
-silently putting every caller behind it into one bucket. That the hosted peer
-is in the default list is a hypothesis, not measured on the hosts.
+silently putting every caller behind it into one bucket. On the hosted deployment
+the peer was checked to be the Docker bridge gateway, inside the default list.
+
+## The scheme, under the same rule (#721)
+
+With uvicorn's proxy headers off, the ASGI scheme behind the TLS proxy is
+`http`, so trailing-slash redirects pointed to `http://`. `forwarded_proto()`
+reads X-Forwarded-Proto only where X-Forwarded-For would be read, and
+`ForwardedProtoMiddleware` and x402's `public_url()` both use it.
 """
 import ipaddress
 import logging
@@ -77,6 +84,7 @@ from functools import lru_cache
 from typing import Optional
 
 from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from app.core.config import TRUST_ANY_PEER, parse_trusted_proxy_cidrs, settings
 
@@ -116,7 +124,7 @@ def _trusted_networks(value: str):
     return parse_trusted_proxy_cidrs(value)
 
 
-def _peer_is_trusted(request: Request) -> bool:
+def _peer_is_trusted(request: HTTPConnection) -> bool:
     """Whether the direct peer may tell us who the caller is (#723).
 
     True for any peer, or none, when TRUSTED_PROXY_CIDRS is `*`. Otherwise the
@@ -198,6 +206,28 @@ def _forwarded_for(headers) -> str:
     if getlist is not None:
         return ",".join(getlist("X-Forwarded-For"))
     return headers.get("X-Forwarded-For") or ""
+
+
+def forwarded_proto(conn: HTTPConnection) -> Optional[str]:
+    """The scheme the caller used, as the trusted proxy reports it (#721).
+
+    `http` or `https` from X-Forwarded-Proto, or None to keep the connection's
+    own scheme. Read under the same rule as X-Forwarded-For: only when
+    TRUSTED_PROXY_HOPS is above 0 and the direct peer is in
+    TRUSTED_PROXY_CIDRS (#723); from anyone else the header is the caller's own
+    text. Header lines are joined and the rightmost entry is used, the one our
+    proxy wrote; any other value than http or https (case-insensitive) is
+    ignored. Shared by `ForwardedProtoMiddleware` and x402's `public_url()`.
+    """
+    if settings.TRUSTED_PROXY_HOPS <= 0 or not _peer_is_trusted(conn):
+        return None
+    getlist = getattr(conn.headers, "getlist", None)
+    if getlist is not None:
+        value = ",".join(getlist("X-Forwarded-Proto"))
+    else:
+        value = conn.headers.get("X-Forwarded-Proto") or ""
+    proto = value.split(",")[-1].strip().lower()
+    return proto if proto in ("http", "https") else None
 
 
 def get_client_ip(request: Request) -> str:

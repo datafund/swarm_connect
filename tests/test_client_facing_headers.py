@@ -8,9 +8,14 @@ from starlette.requests import Request
 from app.core.config import settings
 
 
-def _request(headers, path="/api/v1/stamps/"):
+# The proxy connects from loopback, inside the default TRUSTED_PROXY_CIDRS; the
+# proto is honoured only from such a peer (#721, the #723 rule).
+PROXY_PEER = ("127.0.0.1", 50000)
+
+
+def _request(headers, path="/api/v1/stamps/", client=PROXY_PEER):
     return Request({"type": "http", "method": "POST", "path": path, "query_string": b"",
-                    "scheme": "http", "server": ("gateway.example", 80),
+                    "scheme": "http", "server": ("gateway.example", 80), "client": client,
                     "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]})
 
 
@@ -26,6 +31,25 @@ class TestPublicResourceUrl:
         monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 0)
         req = _request({"Host": "gateway.example", "X-Forwarded-Proto": "https"})
         assert public_url(req).startswith("http://")
+
+    def test_from_a_peer_outside_trusted_proxy_cidrs_the_header_is_ignored(self, monkeypatch):
+        from app.core.config import DEFAULT_TRUSTED_PROXY_CIDRS
+        from app.x402.middleware import public_url
+        monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+        monkeypatch.setattr(settings, "TRUSTED_PROXY_CIDRS", DEFAULT_TRUSTED_PROXY_CIDRS)
+        req = _request({"Host": "gateway.example", "X-Forwarded-Proto": "https"},
+                       client=("203.0.113.9", 50000))
+        assert public_url(req).startswith("http://")
+
+    def test_the_rightmost_header_line_wins(self, monkeypatch):
+        from app.x402.middleware import public_url
+        monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1)
+        req = Request({"type": "http", "method": "POST", "path": "/api/v1/stamps/",
+                       "query_string": b"", "scheme": "http", "server": ("gateway.example", 80),
+                       "client": PROXY_PEER,
+                       "headers": [(b"host", b"gateway.example"), (b"x-forwarded-proto", b"http"),
+                                   (b"x-forwarded-proto", b"https")]})
+        assert public_url(req) == "https://gateway.example/api/v1/stamps/"
 
     def test_a_nonsense_proto_is_ignored(self, monkeypatch):
         from app.x402.middleware import public_url
